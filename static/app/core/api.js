@@ -35,10 +35,14 @@ async function tryAggregate(path) {
 }
 
 
-// 只缓存幂等的 GET；带 token 的接口也缓存，离线时靠它把界面撑起来
-function cacheable(path, method) {
-  return method === 'GET' && !path.startsWith('/api/proxy');
+// 只缓存幂等的 GET；带 token 的接口也缓存，离线时靠它把界面撑起来。
+// noCache 给带时效的接口用（播放直链）：既不能写缓存，也不能拿旧缓存去 revalidate
+function cacheable(path, method, noCache) {
+  return method === 'GET' && !noCache && !path.startsWith('/api/proxy');
 }
+
+// 数据源切换：src=all 时不带参数，保持原来的缓存键与接口兼容
+const srcQ = src => (src && src !== 'all' ? '&src=' + encodeURIComponent(src) : '');
 
 // 后台刷新：拿到新数据就更新缓存，并通知页面重绘一次
 const refreshing = new Set();
@@ -64,7 +68,7 @@ async function revalidate(path, init) {
   finally { refreshing.delete(path); setTimeout(() => refreshing.delete(path), 1000); }
 }
 
-async function request(path, { method = 'GET', body, signal } = {}) {
+async function request(path, { method = 'GET', body, signal, noCache } = {}) {
   const init = { method, headers: {}, signal };
   const tk = getToken();
   if (tk) init.headers['X-Token'] = tk;
@@ -74,7 +78,7 @@ async function request(path, { method = 'GET', body, signal } = {}) {
   }
 
   // 先用缓存把界面画出来，网络在后台跑 —— 启动不再等任何请求
-  if (cacheable(path, method)) {
+  if (cacheable(path, method, noCache)) {
     const cached = await cacheLoad(path);
     if (cached) {
       revalidate(path, init);
@@ -88,7 +92,7 @@ async function request(path, { method = 'GET', body, signal } = {}) {
   } catch (e) {
     // 连不上 NAS：交给上层显示「离线模式」横幅，同时让页面用缓存数据继续渲染
     setOffline(true);
-    if (cacheable(path, method)) {
+    if (cacheable(path, method, noCache)) {
       const live = await tryAggregate(path);
       if (live) return live;
       const cached = await cacheLoad(path);
@@ -107,7 +111,7 @@ async function request(path, { method = 'GET', body, signal } = {}) {
   } catch (e) { data = null; }
   if (!res.ok) {
     // 本地服务用 503 表示"NAS 不可达"：先让客户端自己聚合，再退到缓存
-    if ((res.status === 503 || res.status === 502) && cacheable(path, method)) {
+    if ((res.status === 503 || res.status === 502) && cacheable(path, method, noCache)) {
       const live = await tryAggregate(path);
       if (live) { setOffline(true); return live; }
       const cached = await cacheLoad(path);
@@ -123,7 +127,7 @@ async function request(path, { method = 'GET', body, signal } = {}) {
     err.code = data && data.code;
     throw err;
   }
-  if (cacheable(path, method) && data && typeof data === 'object') {
+  if (cacheable(path, method, noCache) && data && typeof data === 'object') {
     cacheSave(path, data);
     // 顺手把片名收进本地索引：离线时详情页能画出海报和简介
     if (Array.isArray(data.items)) indexTitles(data.items);
@@ -176,16 +180,23 @@ export const api = {
   musicHome: (limit) => request('/api/music/home' + (limit ? '?limit=' + limit : '')),
   musicAlbum: id => request('/api/music/album?id=' + encodeURIComponent(id)),
   musicSearch: kw => request('/api/music/search?kw=' + encodeURIComponent(kw)),
-  musicOnline: kw => request('/api/music/online?kw=' + encodeURIComponent(kw)),
+  musicOnline: (kw, src) => request('/api/music/online?kw=' + encodeURIComponent(kw) + srcQ(src)),
   musicOnlineHome: (fresh) => request('/api/music/online/home' + (fresh ? '?fresh=1' : '')),
-  musicPlCats: () => request('/api/music/playlists/cats'),
-  musicPlRecommend: (limit) => request('/api/music/playlists/recommend?limit=' + (limit || 14)),
-  musicPlaylists: (cat, limit, fresh) => request('/api/music/playlists?cat=' + encodeURIComponent(cat)
-    + '&limit=' + (limit || 24) + (fresh ? '&fresh=1' : '')),
+  musicPlCats: (src) => {
+    const q = srcQ(src);
+    return request('/api/music/playlists/cats' + (q ? '?' + q.slice(1) : ''));
+  },
+  musicPlRecommend: (limit, src) => request('/api/music/playlists/recommend?limit=' + (limit || 14)
+    + srcQ(src)),
+  musicHomeSections: (limit, size, src) => request('/api/music/home/sections?limit=' + (limit || 4)
+    + '&size=' + (size || 30) + srcQ(src)),
+  musicPlaylists: (cat, limit, fresh, src, offset) => request('/api/music/playlists?cat='
+    + encodeURIComponent(cat) + '&limit=' + (limit || 24) + (offset ? '&offset=' + offset : '')
+    + (fresh ? '&fresh=1' : '') + srcQ(src)),
   musicPlaylist: (id) => request('/api/music/playlist?id=' + encodeURIComponent(id)),
   musicOnlineUrl: (id, src) => request('/api/music/online/url?id=' + encodeURIComponent(id)
-    + (src ? '&src=' + encodeURIComponent(src) : '')),
-  musicStream: id => request('/api/music/stream?id=' + encodeURIComponent(id)),
+    + (src ? '&src=' + encodeURIComponent(src) : ''), { noCache: true }),
+  musicStream: id => request('/api/music/stream?id=' + encodeURIComponent(id), { noCache: true }),
   musicLyrics: (id, src, title, artist) => request('/api/music/lyrics?id=' + encodeURIComponent(id)
     + (src ? '&src=' + encodeURIComponent(src) : '')
     + (title ? '&title=' + encodeURIComponent(title) : '')

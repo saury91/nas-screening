@@ -567,6 +567,91 @@ def _catmaps(pool):
     return out
 
 
+def _browse_order(items, limit):
+    """分类浏览的排序：站内按更新时间，跨站交织并给单站设软上限。
+
+    以前是 (year, has_desc) 倒序 —— 所有站同年份的条目挤在一起，
+    响应最快的那一站很容易把首页五排的前 15 条占满。现在：
+      ① 站内先按 time 倒序，缺 time 的用 year + score 兜底（不整批沉底）；
+      ② 跨站按全局 time 倒序交织，某站已出现 cap 次就先放进 deferred，
+         遍历完再按原顺序接回来。cap 随本轮实际应答的站数走：站少就多让点。
+    只改顺序，不去重、不改 partial/total 语义。
+    """
+    def _ts(x):
+        """各家的更新时刻写法不一（"2026-12-01 10:00:00" / "2026/12/1" /
+        epoch 秒），统一成可比较的整数 YYYYMMDDhhmmss。"""
+        t = str(x.get("time") or "").strip()
+        if not t:
+            return 0
+        if t.isdigit() and len(t) >= 9:
+            try:
+                return int(time.strftime("%Y%m%d%H%M%S",
+                                         time.localtime(int(t[:10]))))
+            except (ValueError, OSError):
+                return 0
+        m = re.search(r"(\d{4})\D(\d{1,2})\D(\d{1,2})"
+                      r"(?:\D(\d{1,2})\D(\d{1,2})(?:\D(\d{1,2}))?)?", t)
+        if not m:
+            return 0
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        hh, mi, ss = (int(m.group(4) or 0), int(m.group(5) or 0),
+                      int(m.group(6) or 0))
+        return (y * 10000000000 + mo * 100000000 + d * 1000000
+                + hh * 10000 + mi * 100 + ss)
+
+    def _year(x):
+        try:
+            return int(str(x.get("year") or "").strip()[:4] or 0)
+        except ValueError:
+            return 0
+
+    def _score(x):
+        try:
+            return float(x.get("score") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _key(x):
+        ts = _ts(x)
+        y = _year(x)
+        # 有更新时间的排前面；缺时间的按「当年 1 月 1 日」参与排序，
+        # 这样它不会整体沉到所有有时间的条目之后（站不返回 vod_time 时
+        # 整站在分类页里消失，比排序不精确更糟）
+        return (ts if ts else y * 10000000000, y, _score(x))
+
+    ordered = sorted(items, key=_key, reverse=True)
+
+    nsite = len({it.get("site") or "" for it in ordered})   # 本轮真正应答的站数
+    cap = max(3, min(6, -(-limit // nsite))) if nsite else limit
+    seen, keep, deferred = {}, [], []
+    for it in ordered:
+        s = it.get("site") or ""
+        if seen.get(s, 0) >= cap:
+            deferred.append(it)
+            continue
+        seen[s] = seen.get(s, 0) + 1
+        keep.append(it)
+    # keep 是按时间序、每站不超 cap 的前段；deferred 用来把页填满
+    # （站太少时硬卡 cap 会让一页只剩十几条）。填的时候按站轮转，
+    # 否则后半页又会变回「一个站包场」，只是整体往后挪了一屏。
+    qs, by_name = [], {}
+    for it in deferred:
+        s = it.get("site") or ""
+        if s not in by_name:
+            by_name[s] = []
+            qs.append(by_name[s])
+        by_name[s].append(it)
+    mix = []
+    while qs:
+        rest = []
+        for q in qs:
+            mix.append(q.pop(0))
+            if q:
+                rest.append(q)
+        qs = rest
+    return keep + mix
+
+
 def browse_catalog(cat="", year="", area="", pg=1, limit=60, site=None,
                    deadline=BROWSE_DEADLINE):
     """按大类 / 年份 / 地区浏览片库。
@@ -575,7 +660,8 @@ def browse_catalog(cat="", year="", area="", pg=1, limit=60, site=None,
     回来统一按 type_name 归一、再按年份地区过滤。
     这样不用管各站 ID 怎么排，也不会因为某个站的 ID 变了就整个失效。
     """
-    ck = "browse|%s|%s|%s|%d|%s" % (cat, year, area, pg, site or "")
+    # v2：排序规则变了（更新时间 + 单站软上限），旧缓存里的顺序要一起废掉
+    ck = "browse|v2|%s|%s|%s|%d|%s" % (cat, year, area, pg, site or "")
     c = cache_peek(ck)
     if c is not None:
         # 映射没齐时算出来的结果只短存：等后台把映射补齐，下一次重新聚合
@@ -628,11 +714,11 @@ def browse_catalog(cat="", year="", area="", pg=1, limit=60, site=None,
                                      for k in _area_keys(area))]
 
     # 一页几十部片：封面图床探测不再同步等（等一次就是 3 秒），
-    # 先乐观用第一个封面，探测结果下一次请求就生效
-    items = _dedup(out, limit, pic_wait=0)
-    # 新片优先；同年份里信息全的（有简介）优先
-    items.sort(key=lambda x: (str(x.get("year") or "0"),
-                              1 if x.get("desc") else 0), reverse=True)
+    # 先乐观用第一个封面，探测结果下一次请求就生效。
+    # 顺序必须先排后截：先去重（limit=0 不截断）→ 再按时间排 + 单站软上限 →
+    # 最后截到 limit。若先截后排，「到达顺序」靠前的站会把整页占满，
+    # 软上限就只作用在前几条上，整页仍然偏站。
+    items = _browse_order(_dedup(out, 0, pic_wait=0), limit)[:limit]
     res = {"items": items, "pg": pg, "cat": cat, "year": year, "area": area,
            "more": len(out) > limit, "total": len(out),
            "sites": nsite, "at": int(time.time()),
@@ -656,7 +742,7 @@ def browse_warm():
     """
     for cat in _BROWSE_WARM_CATS:
         try:
-            ck = "browse|%s|||1|" % cat
+            ck = "browse|v2|%s|||1|" % cat
             # 离过期还有 5 分钟以上就不动它，别把用户正在看的那页顶掉
             if cache_valid(ck, _BROWSE_TTL - 300):
                 continue

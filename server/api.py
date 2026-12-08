@@ -714,6 +714,20 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 lim = 120
             return _json(music.home(limit=lim))
+        if path == "/api/music/home/sections":
+            try:
+                lim = max(1, min(8, int(qs.get("limit") or 4)))
+            except Exception:
+                lim = 4
+            try:
+                size = max(1, min(60, int(qs.get("size") or 30)))
+            except Exception:
+                size = 30
+            try:
+                return _json({"sections": musicbox.home_sections(
+                    limit=lim, size=size, src=qs.get("src") or "")})
+            except Exception:
+                return _json({"sections": []})
         if path == "/api/music/album":
             try:
                 return _json(music.album(qs.get("id") or ""))
@@ -724,14 +738,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/music/online/home":
             return _json(music.online_home(fresh=qs.get("fresh") == "1"))
         if path == "/api/music/playlists/cats":
-            return _json({"groups": musicbox.categories()})
+            return _json({"groups": musicbox.categories(src=qs.get("src") or "")})
         if path == "/api/music/playlists/recommend":
             try:
                 lim = max(1, min(30, int(qs.get("limit") or 14)))
             except Exception:
                 lim = 14
             try:
-                return _json({"items": musicbox.recommend(limit=lim)})
+                return _json({"items": musicbox.recommend(
+                    limit=lim, src=qs.get("src") or "")})
             except Exception:
                 return _json({"items": []})
         if path == "/api/music/playlists":
@@ -739,10 +754,15 @@ class Handler(BaseHTTPRequestHandler):
                 lim = max(1, min(60, int(qs.get("limit") or 24)))
             except Exception:
                 lim = 24
-            return _json({"cat": qs.get("cat") or "",
+            try:
+                off = max(0, int(qs.get("offset") or 0))
+            except Exception:
+                off = 0
+            return _json({"cat": qs.get("cat") or "", "offset": off,
                           "items": musicbox.category_playlists(
-                              qs.get("cat") or "", limit=lim,
-                              fresh=qs.get("fresh") == "1")})
+                              qs.get("cat") or "", limit=lim, offset=off,
+                              fresh=qs.get("fresh") == "1",
+                              src=qs.get("src") or "")})
         if path == "/api/music/playlist":
             try:
                 return _json(musicbox.playlist(qs.get("id") or ""))
@@ -753,7 +773,17 @@ class Handler(BaseHTTPRequestHandler):
                 lim = max(1, min(50, int(qs.get("limit") or 30)))
             except Exception:
                 lim = 30
-            return _json(music.online_search(qs.get("kw") or "", limit=lim))
+            kw = qs.get("kw") or ""
+            # 已配在线歌单源时，搜歌也走同一套接口：三端看到的结果一致，
+            # 且曲目自带本机可播放的 /api/music/online/stream 地址。
+            # 没配新源时保留原来的直连搜歌通道，避免破坏旧配置。
+            if musicbox.configured():
+                try:
+                    return _json({"items": musicbox.search(
+                        kw, limit=lim, src=qs.get("src") or ""), "disabled": False})
+                except Exception:
+                    return _json({"items": [], "disabled": False})
+            return _json(music.online_search(kw, limit=lim))
         if path == "/api/music/online/url":
             # 播放时现取，不复用探测阶段的缓存：直连音源的地址带时效
             u = music.online_url(qs.get("id") or "", src=qs.get("src") or "", use_cache=False)

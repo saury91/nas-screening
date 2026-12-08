@@ -16,6 +16,27 @@ let favListener = null;
 let scanTimer = 0;
 let scanTries = 0;
 
+// 数据源切换：推荐/精选/分类/搜索各自记一个选择，切换后立刻按新源重拉。
+// 前四家有歌单/榜单/分类；后四家（咪咕/B站/街声/千千）只有曲目搜索，
+// 只放在搜索区的 chip 里，切到另外三块只会看到空栏目。
+const SRC_OPTS = [
+  { id: 'all', name: '全部' },
+  { id: 'netease', name: '网易' },
+  { id: 'qq', name: 'QQ' },
+  { id: 'bodian', name: '波点' },
+];
+const SEARCH_SRC_OPTS = SRC_OPTS.concat([
+  { id: 'migu', name: '咪咕' },
+  { id: 'bilibili', name: 'B站' },
+  { id: 'streetvoice', name: '街声' },
+  { id: 'qianqian', name: '千千' },
+]);
+const srcPick = { rec: 'all', sec: 'all', cat: 'all', search: 'all' };
+const srcName = id => (SEARCH_SRC_OPTS.find(o => o.id === id) || SEARCH_SRC_OPTS[0]).name;
+const srcChips = key => (key === 'search' ? SEARCH_SRC_OPTS : SRC_OPTS).map(o =>
+  `<button class="cat-chip${srcPick[key] === o.id ? ' on' : ''}"
+    data-src="${o.id}" data-focus>${o.name}</button>`).join('');
+
 function stopScanPoll() {
   clearTimeout(scanTimer);
   scanTimer = 0;
@@ -53,10 +74,12 @@ export async function render(root, ctx) {
         <span class="spacer"></span>
         <button class="btn sm ghost" id="m-res-back" data-focus>${icon('back')}返回推荐</button>
       </div>
+      <div class="src-tabs" id="m-res-src" style="margin:0 0 6px"></div>
       <div id="m-online-list"></div>
     </section>
     <div id="m-fav"></div>
     <div id="m-online-home"></div>
+    <div id="m-online-sections"></div>
     <div id="m-cats"></div>
     <div id="mbody"><div class="album-grid">${Array(8).fill('<div class="skl" style="aspect-ratio:1;border-radius:14px"></div>').join('')}</div></div>
   </div>`;
@@ -68,7 +91,9 @@ export async function render(root, ctx) {
   const listEl = root.querySelector('#m-online-list');
   const tipEl = root.querySelector('#m-res-tip');
   const titleEl = root.querySelector('#m-res-title');
+  const resSrcEl = root.querySelector('#m-res-src');
   const shelvesEl = root.querySelector('#m-online-home');
+  const sectionsEl = root.querySelector('#m-online-sections');
   const favEl = root.querySelector('#m-fav');
   let onlineTracks = [];
   let onlineSeq = 0;
@@ -76,6 +101,7 @@ export async function render(root, ctx) {
   const showResults = on => {
     resultsEl.hidden = !on;
     shelvesEl.style.display = on ? 'none' : '';
+    sectionsEl.style.display = on ? 'none' : '';
     favEl.style.display = on ? 'none' : '';
     const cats = root.querySelector('#m-cats');
     if (cats) cats.style.display = on ? 'none' : '';
@@ -103,6 +129,7 @@ export async function render(root, ctx) {
   };
 
   // 服务端搜索：以前只在前 24 张专辑里做前端过滤，曲库一大就等于搜不到
+  const paintResSrc = () => { resSrcEl.innerHTML = srcChips('search'); };
   const doSearch = debounce(async () => {
     const k = kw;
     const token = ++seq;
@@ -115,6 +142,7 @@ export async function render(root, ctx) {
       return;
     }
     showResults(true);
+    paintResSrc();
     titleEl.textContent = `搜索「${k}」`;
     tipEl.textContent = '搜索中…';
     listEl.innerHTML = '';
@@ -135,8 +163,9 @@ export async function render(root, ctx) {
     // 在线音源
     if (k.length >= 2) {
       const oToken = ++onlineSeq;
+      const src = srcPick.search;
       try {
-        const d = await api.musicOnline(k);
+        const d = await api.musicOnline(k, src);
         if (oToken !== onlineSeq || token !== seq) return;
         onlineTracks = d.items || [];
         onlineTip = d.disabled && !onlineTracks.length
@@ -145,7 +174,9 @@ export async function render(root, ctx) {
         paintOnline();
         tipEl.textContent = d.disabled
           ? ''
-          : onlineTracks.length ? `在线 ${onlineTracks.length} 首 · 标了时长的多为完整版` : '';
+          : onlineTracks.length
+            ? `在线 ${onlineTracks.length} 首 · ${srcName(src)}${src === 'all' ? '多源合并' : ''}`
+            : '';
       } catch (e) {
         if (oToken !== onlineSeq) return;
         onlineTracks = [];
@@ -155,6 +186,14 @@ export async function render(root, ctx) {
     }
   }, 350);
   runSearchRef = doSearch;
+
+  resSrcEl.onclick = e => {
+    const chip = e.target.closest('[data-src]');
+    if (!chip || chip.dataset.src === srcPick.search) return;
+    srcPick.search = chip.dataset.src;
+    paintResSrc();
+    if (kw) { onlineTracks = []; doSearch(); }
+  };
 
   kwInput.addEventListener('input', () => {
     kw = kwInput.value.trim();
@@ -189,6 +228,7 @@ export async function render(root, ctx) {
   // （以前把每个歌单摊成 10 首歌，一屏 60 首，既看不出是歌单也没法整单收藏）
   const oHome = root.querySelector('#m-online-home');
   let recPls = [];
+  let recToken = 0;
   const plCard = (p, i, attr) => `
     <div class="pl-card" data-focus tabindex="0" role="button" ${attr}="${i}"
          aria-label="打开歌单 ${esc(p.name)}">
@@ -201,28 +241,156 @@ export async function render(root, ctx) {
     </div>`;
 
   const renderOnlineHome = async () => {
+    const token = ++recToken;
+    const src = srcPick.rec;
     try {
-      const d = await api.musicPlRecommend(14);
+      const d = await api.musicPlRecommend(14, src);
+      if (token !== recToken) return;
       recPls = d.items || [];
-    } catch (e) { recPls = []; }
-    oHome.innerHTML = recPls.length ? `
+    } catch (e) {
+      if (token !== recToken) return;
+      recPls = [];
+    }
+    oHome.innerHTML = `
       <section class="section" style="margin:20px 0 0">
-        <div class="section-head shelf-head">
+        <div class="section-head shelf-head sec-head">
           <div class="shelf-meta">
             <h2 class="section-title">推荐歌单</h2>
             <span class="section-sub">编辑挑的，点开就是整张歌单</span>
           </div>
+          <span class="spacer"></span>
+          <div class="src-tabs">${srcChips('rec')}</div>
         </div>
-        <div class="pl-rail">${recPls.map((p, i) => plCard(p, i, 'data-rec')).join('')}</div>
-      </section>` : '';
+        ${recPls.length
+          ? `<div class="pl-rail">${recPls.map((p, i) => plCard(p, i, 'data-rec')).join('')}</div>`
+          : '<p class="hint" style="margin:8px 0">这个数据源暂时没有推荐歌单，换一个试试</p>'}
+      </section>`;
   };
   oHome.onclick = e => {
+    const chip = e.target.closest('[data-src]');
+    if (chip) {
+      if (chip.dataset.src === srcPick.rec) return;
+      srcPick.rec = chip.dataset.src;
+      oHome.querySelectorAll('[data-src]').forEach(b =>
+        b.classList.toggle('on', b.dataset.src === srcPick.rec));
+      renderOnlineHome();
+      return;
+    }
     const card = e.target.closest('[data-rec]');
     if (!card) return;
     const p = recPls[+card.dataset.rec];
     if (p) go('/music/playlist?id=' + encodeURIComponent(p.id));
   };
+  // 精选曲目：一个区域、几个横向 tab 切换，别把三张长列表直接摞在页面上
+  let secToken = 0;
+  const renderSections = async () => {
+    const token = ++secToken;
+    const src = srcPick.sec;
+    const srcRow = `<div class="src-tabs">${srcChips('sec')}</div>`;
+    sectionsEl.innerHTML = `<section class="section" style="margin:20px 0 0">
+      <div class="section-head shelf-head sec-head">
+        <div class="shelf-meta">
+          <h2 class="section-title">为你精选</h2>
+          <span class="section-sub">正在挑歌…</span>
+        </div>
+        <span class="spacer"></span>
+        ${srcRow}
+      </div>
+      <div class="tracklist">
+        ${Array(6).fill(`<div class="track"><span class="t-no">·</span>
+          <span class="t-name"><span class="skl skl-line" style="width:42%"></span></span></div>`).join('')}
+      </div>
+    </section>`;
+    let sections = [];
+    try {
+      sections = (await api.musicHomeSections(4, 30, src)).sections || [];
+    } catch (e) { sections = []; }
+    if (token !== secToken) return;    // 数据源切得快，只画最后一次的结果
+    if (!sections.length) {
+      sectionsEl.innerHTML = `<section class="section" style="margin:20px 0 0">
+        <div class="section-head shelf-head sec-head">
+          <div class="shelf-meta">
+            <h2 class="section-title">为你精选</h2>
+            <span class="section-sub">这个数据源暂时没有榜单，换一个试试</span>
+          </div>
+          <span class="spacer"></span>
+          ${srcRow}
+        </div>
+      </section>`;
+      return;
+    }
+    sectionsEl.innerHTML = `<section class="section" style="margin:20px 0 0">
+      <div class="section-head shelf-head sec-head">
+        <div class="shelf-meta">
+          <h2 class="section-title">为你精选</h2>
+          <span class="section-sub" id="sec-sub"></span>
+        </div>
+        <span class="spacer"></span>
+        ${srcRow}
+        <button class="btn sm ghost" id="sec-play" data-focus>${icon('play')}播放全部</button>
+      </div>
+      <div class="sec-tabs">
+        ${sections.map((s, i) => `<button class="cat-chip sec-tab${i === 0 ? ' on' : ''}"
+          data-sec-tab="${i}" data-focus>${esc(s.name)}</button>`).join('')}
+      </div>
+      <div class="tracklist" id="sec-list"></div>
+    </section>`;
+    const listBox = sectionsEl.querySelector('#sec-list');
+    const subEl = sectionsEl.querySelector('#sec-sub');
+    let active = 0;
+    const paintSec = () => {
+      const sec = sections[active];
+      if (!sec) return;
+      subEl.textContent = `${sec.tracks.length} 首 · 点开即播`;
+      listBox.innerHTML = sec.tracks.map((t, i) => `
+        <div class="track has-art" data-focus tabindex="0" role="button"
+             data-sti="${i}" aria-label="播放 ${esc(t.title)}">
+          <span class="t-no">${i + 1}</span>
+          <span class="t-art">${t.cover
+            ? `<img src="${esc(t.cover)}" alt="" loading="lazy" onerror="this.remove()">`
+            : '<i></i>'}</span>
+          <span class="t-name">${esc(t.title)}</span>
+          <span class="t-artist">${esc(t.artist || '')}</span>
+        </div>`).join('');
+      sectionsEl.querySelectorAll('[data-sec-tab]').forEach((b, i) =>
+        b.classList.toggle('on', i === active));
+    };
+    paintSec();
+    sectionsEl.onclick = e => {
+      const chip = e.target.closest('[data-src]');
+      if (chip) {
+        if (chip.dataset.src === srcPick.sec) return;
+        srcPick.sec = chip.dataset.src;
+        renderSections();
+        return;
+      }
+      const tab = e.target.closest('[data-sec-tab]');
+      if (tab) {
+        const i = +tab.dataset.secTab;
+        if (i === active) return;
+        active = i;
+        paintSec();
+        return;
+      }
+      if (e.target.closest('#sec-play')) {
+        const sec = sections[active];
+        if (!sec || !sec.tracks.length) return;
+        playQueue(sec.tracks, 0);
+        toast(`播放「${sec.name}」共 ${sec.tracks.length} 首`);
+        return;
+      }
+      const row = e.target.closest('[data-sti]');
+      if (!row) return;
+      const sec = sections[active];
+      const i = +row.dataset.sti;
+      if (!sec || !sec.tracks[i]) return;
+      playQueue(sec.tracks, i);
+      toast('开始播放 ' + sec.tracks[i].title);
+    };
+  };
+
   renderOnlineHome();
+  renderSections();
   renderCategories(root);
 
   // 我的收藏：在播放器里点心心，这里就会出现
@@ -296,6 +464,16 @@ export async function render(root, ctx) {
   pollScan(root);
 }
 
+/** 扫盘进行中只刷新 #sum 上的进度文案，#mbody 的专辑墙保持原样 */
+function paintScanTip(root) {
+  const sum = root.querySelector('#sum');
+  if (!sum) return;
+  const n = home.total || (home.albums || []).length;
+  sum.textContent = n
+    ? `正在扫描音乐目录…已收录 ${n} 张专辑`
+    : '正在扫描音乐目录…首次会比较慢';
+}
+
 /** 首次扫盘在服务端后台进行，这里每 2.5 秒问一次，扫完就停 */
 function pollScan(root) {
   stopScanPoll();
@@ -307,7 +485,10 @@ function pollScan(root) {
       const d = await api.musicHome(200);
       if (!root.isConnected) return;
       home = d;
-      paint(root);
+      // 每 2.5 秒全量 paint 会把最多 200 张专辑卡和封面 img 重造一遍，
+      // 扫盘期间只要更新进度；扫完（或出错）再完整重绘这一次
+      if (home.scanning && !home.error) paintScanTip(root);
+      else paint(root);
       pollScan(root);
     } catch (e) {
       pollScan(root);                    // 网络抖一下就再来，不弹错
@@ -433,49 +614,78 @@ function fmtPlay(n) {
 
 let catState = null;   // 页面级记忆：返回时不至于跳回默认分类
 
+const PAGE = 24;       // 分类歌单每页张数
+
+async function fetchCatGroups(src) {
+  try {
+    return (await api.musicPlCats(src)).groups || [];
+  } catch (e) {
+    return [];
+  }
+}
+
 async function renderCategories(root) {
   const box = root.querySelector('#m-cats');
   if (!box) return;
-  let groups = [];
-  try {
-    groups = (await api.musicPlCats()).groups || [];
-  } catch (e) { groups = []; }
-  if (!groups.length) { box.innerHTML = ''; return; }
-
-  let gi = 0, si = 0;
-  if (catState) {
-    gi = Math.max(0, groups.findIndex(g => g.name === catState.g));
-    const subs = groups[gi] ? groups[gi].subs : [];
-    si = Math.max(0, subs.findIndex(s => s.name === catState.s));
-  } else {
-    // 默认落在「语种 · 华语」，大众向且一定存在；没有就退到第一组第一项
-    const g = groups.findIndex(x => x.name === '语种');
-    if (g >= 0) {
-      gi = g;
-      const k = groups[g].subs.findIndex(s => s.name === '华语');
-      if (k >= 0) si = k;
-    }
-  }
 
   box.innerHTML = `
     <section class="section" style="margin:20px 0 0">
-      <div class="section-head shelf-head">
+      <div class="section-head shelf-head sec-head">
         <div class="shelf-meta">
           <h2 class="section-title">分类歌单</h2>
-          <span class="section-sub">主题 · 语种 · 风格 · 场景 · 情感</span>
+          <span class="section-sub" id="cat-sub">主题 · 语种 · 风格 · 场景 · 情感</span>
         </div>
+        <span class="spacer"></span>
+        <div class="src-tabs" id="cat-src">${srcChips('cat')}</div>
       </div>
       <div class="cat-tabs" id="cat-tabs"></div>
       <div class="cat-chips" id="cat-chips"></div>
       <div class="pl-grid" id="cat-grid"></div>
+      <div id="cat-more-box"></div>
     </section>`;
 
+  const srcEl = box.querySelector('#cat-src');
+  const subEl = box.querySelector('#cat-sub');
   const tabsEl = box.querySelector('#cat-tabs');
   const chipsEl = box.querySelector('#cat-chips');
   const gridEl = box.querySelector('#cat-grid');
-  let items = [], token = 0;
+  const moreBox = box.querySelector('#cat-more-box');
+
+  let groups = [];
+  let gi = 0, si = 0;
+  let items = [], offset = 0, hasMore = false, loading = false;
+  let token = 0, treeToken = 0;
+
+  // 默认落在「语种 · 华语」，大众向且一定存在；没有就退到第一组第一项。
+  // 从别的页面回来时恢复上次的分类（但换了数据源就重新选默认）。
+  const resetPicks = () => {
+    gi = 0; si = 0;
+    if (catState && catState.src === srcPick.cat) {
+      const g = groups.findIndex(x => x.name === catState.g);
+      if (g >= 0) {
+        gi = g;
+        const subs = groups[g].subs || [];
+        const k = subs.findIndex(s => s.name === catState.s);
+        si = Math.max(0, k);
+      }
+      return;
+    }
+    const g = groups.findIndex(x => x.name === '语种');
+    if (g >= 0) {
+      gi = g;
+      const k = (groups[g].subs || []).findIndex(s => s.name === '华语');
+      if (k >= 0) si = k;
+    }
+  };
+
+  const paintSrc = () => { srcEl.innerHTML = srcChips('cat'); };
 
   const paintTabs = () => {
+    if (!groups.length) {
+      tabsEl.innerHTML = '';
+      chipsEl.innerHTML = '';
+      return;
+    }
     tabsEl.innerHTML = groups.map((g, i) =>
       `<button class="cat-tab${i === gi ? ' on' : ''}" data-gi="${i}" data-focus>${esc(g.name)}</button>`
     ).join('');
@@ -487,6 +697,7 @@ async function renderCategories(root) {
   const paintGrid = () => {
     if (!items.length) {
       gridEl.innerHTML = '<p class="hint" style="margin:8px 0">这个分类暂时没有歌单，换一个试试</p>';
+      moreBox.innerHTML = '';
       return;
     }
     gridEl.innerHTML = items.map((p, i) => `
@@ -499,45 +710,104 @@ async function renderCategories(root) {
         <p class="pl-name">${esc(p.name)}</p>
         <p class="pl-meta">${p.play ? fmtPlay(p.play) + ' 次播放' : (p.count ? p.count + ' 首' : '')}</p>
       </div>`).join('');
+    moreBox.innerHTML = hasMore
+      ? `<div class="load-more"><button class="btn sm" id="cat-more" data-focus>加载更多</button></div>`
+      : '';
   };
 
-  const load = async () => {
-    const g = groups[gi], sub = (g.subs || [])[si];
+  // reset=true 换分类/换数据源；false 是「加载更多」，只往后面的页取
+  const load = async (isReset = true) => {
+    const g = groups[gi];
+    const sub = g && (g.subs || [])[si];
     if (!sub) return;
-    catState = { g: g.name, s: sub.name };
+    if (!isReset && (loading || !hasMore)) return;
     const t = ++token;
-    gridEl.innerHTML = Array(12).fill('<div class="skl" style="aspect-ratio:1;border-radius:14px"></div>').join('');
+    const src = srcPick.cat;
+    loading = true;
+    if (isReset) {
+      items = []; offset = 0; hasMore = false;
+      catState = { src, g: g.name, s: sub.name };
+      gridEl.innerHTML = Array(12).fill(
+        '<div class="skl" style="aspect-ratio:1;border-radius:14px"></div>').join('');
+      moreBox.innerHTML = '';
+    } else {
+      const btn = moreBox.querySelector('#cat-more');
+      if (btn) { btn.disabled = true; btn.textContent = '加载中…'; }
+    }
+    let page = [];
     try {
-      const d = await api.musicPlaylists(sub.id, 24);
+      const d = await api.musicPlaylists(sub.id, PAGE, false, src, offset);
       if (t !== token) return;
-      items = d.items || [];
+      page = d.items || [];
     } catch (e) {
       if (t !== token) return;
-      items = [];
+      page = [];
     }
+    loading = false;
+    items = isReset ? page : items.concat(page);
+    offset += page.length >= PAGE ? PAGE : 0;
+    hasMore = page.length >= PAGE;
     paintGrid();
   };
 
-  paintTabs();
-  load();
+  // 数据源变了，分类树也整套换掉（网易给中文分类名，QQ 给 categoryId）
+  const switchSrc = async id => {
+    if (id === srcPick.cat) return;
+    srcPick.cat = id;
+    catState = null;
+    paintSrc();
+    const t = ++treeToken;
+    token++;                       // 让在途的歌单请求失效
+    loading = false;
+    groups = []; gi = 0; si = 0;
+    items = []; offset = 0; hasMore = false;
+    subEl.textContent = '正在读取分类…';
+    tabsEl.innerHTML = ''; chipsEl.innerHTML = '';
+    gridEl.innerHTML = '';
+    moreBox.innerHTML = '';
+    const gs = await fetchCatGroups(id);
+    if (t !== treeToken) return;
+    groups = gs;
+    if (!groups.length) {
+      subEl.textContent = '这个数据源暂时没有分类，换一个试试';
+      return;
+    }
+    subEl.textContent = '主题 · 语种 · 风格 · 场景 · 情感';
+    resetPicks();
+    paintTabs();
+    load(true);
+  };
+
+  groups = await fetchCatGroups(srcPick.cat);
+  if (!box.isConnected) return;
+  if (!groups.length) {
+    subEl.textContent = '这个数据源暂时没有分类，换一个试试';
+  } else {
+    resetPicks();
+    paintTabs();
+    load(true);
+  }
 
   box.onclick = e => {
+    const chip = e.target.closest('[data-src]');
+    if (chip) { switchSrc(chip.dataset.src); return; }
+    if (e.target.closest('#cat-more')) { load(false); return; }
     const tab = e.target.closest('[data-gi]');
     if (tab) {
       const i = +tab.dataset.gi;
       if (i === gi) return;
       gi = i; si = 0;
       paintTabs();
-      load();
+      load(true);
       return;
     }
-    const chip = e.target.closest('[data-si]');
-    if (chip) {
-      const i = +chip.dataset.si;
+    const sub = e.target.closest('[data-si]');
+    if (sub) {
+      const i = +sub.dataset.si;
       if (i === si) return;
       si = i;
       paintTabs();
-      load();
+      load(true);
       return;
     }
     const card = e.target.closest('[data-pi]');

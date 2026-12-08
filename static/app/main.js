@@ -189,7 +189,8 @@ async function boot() {
   // 后台拿到新数据后，安静地把当前页重画一次（播放中不打扰）
   window.addEventListener('app:fresh', () => {
     if (!lastRoute) return;
-    if (document.querySelector('.playerlayer')) return;      // 正在播，别动
+    const pl = document.querySelector('.playerlayer');
+    if (pl && !pl.hidden) return;                             // 正在播，别动
     // 分类页自己会更新（fetchPage 拿到新数据就重画）：整页重建会把滚动位置
     // 顶回顶部、还把已经画好的封面全丢掉重下一遍，视觉上就是"闪一下 + 卡"
     if (parseRoute().path === '/browse') return;

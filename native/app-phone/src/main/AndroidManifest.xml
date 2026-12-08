@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 熄屏/后台播放：ExoPlayer 的 setWakeMode 要拿 WiFi 锁 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- 扫码配对：手机端扫电视上的二维码 -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />

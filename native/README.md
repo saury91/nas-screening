@@ -225,12 +225,32 @@ Hero 轮播的前 6 条，「热门推荐 / 最近更新」里不再出现（`dr
 接口是公开的聚合服务（Meting 风格），**不需要登录、没有签名**：
 
 ```
-GET /netease/playlist/recommend?limit=N     推荐歌单
-GET /getPlaylistCategory                    分类树
-GET /netease/playlist/category?type=&limit= 分类歌单
-GET /meting/?type=playlist&id=             歌单详情（含曲目 id）
-GET /meting/?type=url&id=                  播放地址（302 到 CDN）
+GET /netease/playlist/recommend?limit=N&src=   推荐歌单
+GET /getPlaylistCategory?src=                  分类树
+GET /netease/playlist/category?type=&limit=&offset=&src=  分类歌单（分页）
+GET /netease/search/song?keywords=&src=        搜歌
+GET /meting/?type=playlist&id=                 歌单详情（含曲目 id）
+GET /meting/?type=url&id=                      播放地址（302 到 CDN）
 ```
+
+数据源（`src`）和网页端同一套口径，常量集中在 `ui-media` 的 `MusicSources`：
+
+- 发现区（推荐 + 分类）**4 家**：全部 / 网易 / QQ / 波点。`src=all` 时客户端不拼 `src`，
+  保持旧的多源合并行为。
+- 选择器不占行：手机是「音乐」标题旁的一颗小标签，电视并进「推荐歌单」这条标题行的
+  末尾（`网易 ▾`），按 OK 就地换成四个选项后选完收起 —— 展开时行高不变，封面不会被顶下去。
+  原来是四颗 48dp 大胶囊平铺一整行，和下面「语种/风格」的二级 chip 长成两排同级按钮，
+  分不清哪排是导航。
+- 搜索区 **8 家**：再加 咪咕 / B站 / 街声 / 千千。后四家在上游只有曲目搜索，
+  所以**不进推荐/分类** —— 切过去是空列表，不会拿网易或自建歌单冒充。
+- 分类歌单每页 24 张，「加载更多」按屏上已有条数当 offset 往后取；
+  取回空就表示没有更多了（波点只有一个分类库、一页就到底）。
+- 缓存键必须带 `src`（`music:cats:<src>`、`music:list:<src>:<cat|rec>`），
+  否则切源会先闪一下上一个源的磁盘缓存。
+
+已知上游限制：QQ 的分类接口不回曲目数（`trackCount` 恒为 0），
+所以卡片按「曲目数 > 0」筛选会把 QQ 整页删掉；客户端只按「打开过且拿不到曲目」过滤，
+0 首时也不画「0 首」角标。
 
 只有聚合域名校验 Referer（`https://disabled.invalid/`），**上游 CDN 本身不校验**。
 所以流程是：App 拿一次 302 的 `Location`（不解跳转），把最终 CDN 地址交给 ExoPlayer 直接播，

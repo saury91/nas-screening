@@ -656,10 +656,13 @@ class MainActivity : ComponentActivity() {
                         detailHttp = musicDetailHttp,
                     )
                 }
-                val doMusicCats: () -> Flow<List<NasApi.MusicCatGroup>> = {
+                // 分类歌单每页 24 张（和网页端同一个值，翻页按钮按这个 offset 往后接）
+                val musicPage = 24
+                val doMusicCats: (String) -> Flow<List<NasApi.MusicCatGroup>> = { src ->
                     flow {
                         val ser = ListSerializer(NasApi.MusicCatGroup.serializer())
-                        val key = "music:cats"
+                        // 分类树按数据源各存一份：网易是中文分类名，QQ 是官方 categoryId
+                        val key = "music:cats:" + com.projectionroom.ui.music.MusicSources.keyOf(src)
                         val ctx = this@MainActivity
                         val cached = withContext(Dispatchers.IO) { FeedCache.read(ctx, key, ser) }
                         if (cached != null) emit(cached.value)
@@ -668,7 +671,7 @@ class MainActivity : ComponentActivity() {
                         ) {
                             return@flow
                         }
-                        val fresh = runCatching { musicApi.categories() }.getOrDefault(emptyList())
+                        val fresh = runCatching { musicApi.categories(src) }.getOrDefault(emptyList())
                         if (fresh.isNotEmpty()) {
                             emit(fresh)
                             withContext(Dispatchers.IO) {
@@ -677,10 +680,12 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                val doMusicLists: (String) -> Flow<List<NasApi.Playlist>> = { cat ->
+                val doMusicLists: (String, String) -> Flow<List<NasApi.Playlist>> = { src, cat ->
                     flow {
                         val ser = ListSerializer(NasApi.Playlist.serializer())
-                        val key = "music:list:$cat"
+                        // src 必须进 key：否则切到 QQ 会先闪一下网易那份缓存
+                        val key = "music:list:" + com.projectionroom.ui.music.MusicSources.keyOf(src) +
+                            ":" + cat.ifBlank { "rec" }
                         val ctx = this@MainActivity
                         val cached = withContext(Dispatchers.IO) { FeedCache.read(ctx, key, ser) }
                         if (cached != null) emit(cached.value)
@@ -691,7 +696,8 @@ class MainActivity : ComponentActivity() {
                         }
                         // 空分类 = 首屏「推荐」：直接给推荐歌单，别拿空字符串去查
                         val local = runCatching {
-                            if (cat.isBlank()) musicApi.recommend(14) else musicApi.categoryPlaylists(cat)
+                            if (cat.isBlank()) musicApi.recommend(14, src)
+                            else musicApi.categoryPlaylists(cat, musicPage, 0, src)
                         }.getOrDefault(emptyList())
                         val fresh = local
                         if (fresh.isNotEmpty()) {
@@ -702,6 +708,11 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                // 分类歌单「加载更多」：offset 由页面按已有条数给，不缓存（翻页内容只在当次有效）
+                val doMusicMore: suspend (String, String, Int, Int) -> List<NasApi.Playlist> =
+                    { src, cat, offset, limit ->
+                        musicApi.categoryPlaylists(cat, limit, offset, src)
+                    }
                 // 不吞异常：超时 / HTTP 5xx / 域名解析失败都要原样交给歌单页，
                 // 页面据此显示具体原因（以前一律压成空详情，全显示「取不到曲目」，
                 // 明明是自己网络断了却像是歌单没了）
@@ -1219,6 +1230,7 @@ class MainActivity : ComponentActivity() {
                                         // 下拉刷新：三路请求都要绕过磁盘缓存的新鲜期
                                         onForceRefresh = { FeedCache.force() },
                                         loadPlaylists = doMusicLists,
+                                        loadMorePlaylists = doMusicMore,
                                         onOpenPlaylist = { p ->
                                             screen = Screen.Playlist(
                                                 id = p.id, name = p.name,
@@ -1226,10 +1238,11 @@ class MainActivity : ComponentActivity() {
                                             )
                                         },
                                         // 音乐页顶栏那颗放大镜搜的是歌，不是片：
-                                        // 走和歌单同一套聚合接口（App 直连，NAS 不参与）
-                                        searchTracks = { kw ->
-                                            runCatching { musicApi.search(kw) }
-                                                .getOrDefault(emptyList())
+                                        // 走和歌单同一套聚合接口（App 直连，NAS 不参与）。
+                                        // 不吞异常：断网/502 要抛给页面显示「搜索失败」，
+                                        // 压成空列表会被当成「没有找到」；取消同理必须原样抛
+                                        searchTracks = { kw, src ->
+                                            musicApi.search(kw, 40, src)
                                         },
                                         onPlayTracks = { tracks, index ->
                                             val q = tracks.map {
@@ -1391,15 +1404,16 @@ class MainActivity : ComponentActivity() {
                                 loadCats = doMusicCats,
                                 onForceRefresh = { FeedCache.force() },
                                 loadPlaylists = doMusicLists,
+                                loadMorePlaylists = doMusicMore,
                                 onOpenPlaylist = { p ->
                                             screen = Screen.Playlist(
                                                 id = p.id, name = p.name,
                                                 cover = p.cover, count = p.count, from = s,
                                             )
                                         },
-                                searchTracks = { kw ->
-                                    runCatching { musicApi.search(kw) }
-                                        .getOrDefault(emptyList())
+                                // 同上：异常（含取消）原样抛给搜索页，别压成空列表
+                                searchTracks = { kw, src ->
+                                    musicApi.search(kw, 40, src)
                                 },
                                 onPlayTracks = { tracks, index ->
                                     val q = tracks.map {
@@ -2286,6 +2300,29 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    /**
+     * 真正退出（首页按 BACK / 从最近任务划掉）时把 App 收干净。
+     *
+     * 音乐服务是 START_STICKY —— 不主动 stop 的话，进程会一直挂在那儿等系统
+     * 重启它，用户看到的就是「App 已经退出了，音乐还在后台放」。
+     *
+     * `isFinishing` 用来区分「主动退出」和「系统回收 / 配置变更」：
+     * 后者不能收摊，否则用户转个屏音乐就没了。
+     */
+    override fun onDestroy() {
+        if (isFinishing) {
+            // 只 pause 不够：MusicBox 里的 ExoPlayer 实例还在，音频输出就还在。
+            // 必须 shutdown 把它整个释放掉
+            runCatching { com.projectionroom.ui.music.MusicBox.shutdown() }
+            runCatching {
+                stopService(
+                    android.content.Intent(this, com.projectionroom.app.MusicService::class.java)
+                )
+            }
+        }
+        super.onDestroy()
     }
 
     /**

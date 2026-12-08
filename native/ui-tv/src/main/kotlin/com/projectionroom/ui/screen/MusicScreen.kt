@@ -2,7 +2,9 @@ package com.projectionroom.ui.screen
 
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -39,14 +41,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.text.font.FontWeight
@@ -73,6 +78,7 @@ import com.projectionroom.ui.theme.ProomType
 import com.projectionroom.ui.theme.ProomMotion
 import com.projectionroom.ui.theme.TvLayout
 import com.projectionroom.ui.theme.textBlockHeight
+import com.projectionroom.ui.music.MusicSources
 import kotlin.time.Duration.Companion.minutes
 import com.projectionroom.ui.component.RemoteImage
 
@@ -87,15 +93,16 @@ import com.projectionroom.ui.component.RemoteImage
  */
 @Composable
 fun MusicScreen(
-    /** 分类树来源（现在是 App 直连上游聚合接口，不走 NAS） */
-    /** 分类，流式：先磁盘缓存，再源站 */
-    loadCats: () -> Flow<List<NasApi.MusicCatGroup>>,
-    /** 某个分类下的歌单；传空串表示「推荐」 */
+    /** 分类，流式：先磁盘缓存，再源站。[src] 是数据源（all / netease / qq / bodian） */
+    loadCats: (src: String) -> Flow<List<NasApi.MusicCatGroup>>,
     /** 歌单（cat 为空 = 推荐），流式：先磁盘缓存，再源站 */
-    loadPlaylists: (cat: String) -> Flow<List<NasApi.Playlist>>,
+    loadPlaylists: (src: String, cat: String) -> Flow<List<NasApi.Playlist>>,
     onOpenPlaylist: (NasApi.Playlist) -> Unit,
+    /** 分类歌单翻页：offset 用屏上已有条数 */
+    loadMorePlaylists: suspend (src: String, cat: String, offset: Int, limit: Int) -> List<NasApi.Playlist> =
+        { _, _, _, _ -> emptyList() },
     /** 搜歌（和歌单同一个聚合接口） */
-    searchTracks: suspend (String) -> List<NasApi.Track> = { emptyList() },
+    searchTracks: suspend (kw: String, src: String) -> List<NasApi.Track> = { _, _ -> emptyList() },
     /** 点搜索结果：把整份结果当队列交给播放器 */
     onPlayTracks: (List<NasApi.Track>, Int) -> Unit = { _, _ -> },
     /** 返回。音乐现在是一级 tab，电视上不再需要返回入口；保留给其它调用方 */
@@ -106,13 +113,20 @@ fun MusicScreen(
     /** 一级导航（tab 条）。非空时顶栏由它接管，页面自己不再画返回 */
     nav: com.projectionroom.ui.component.TvRootNav? = null,
 ) {
-    var cats by remember { mutableStateOf(MusicCache.cats()) }
+    val pageSize = 24
+    val scope = rememberCoroutineScope()
+    // 数据源：只有前四家有歌单/分类
+    var src by remember { mutableStateOf(MusicSources.discovery.first().id) }
+    // 数据源选择条是否展开。和手机端同一套组织方式：平时只有一颗小标签，
+    // 按 OK 才铺开四个选项 —— 原来平铺四颗大胶囊，一进页就先声夺人地占掉一整行
+    var srcOpen by remember { mutableStateOf(false) }
+    var cats by remember { mutableStateOf(MusicCache.cats(src)) }
     // 推荐区
-    var rec by remember { mutableStateOf(MusicCache.lists(REC_KEY).orEmpty()) }
+    var rec by remember { mutableStateOf(MusicCache.lists(recKey(src)).orEmpty()) }
     // 两路数据是否已经拉完（缓存命中也算）。没有这两位就分不清
     // 「还在拉」和「拉回空」，没配音乐接口时会一直停在骨架屏上。
-    var catsLoaded by remember { mutableStateOf(MusicCache.cats().isNotEmpty()) }
-    var recLoaded by remember { mutableStateOf(MusicCache.lists(REC_KEY) != null) }
+    var catsLoaded by remember { mutableStateOf(MusicCache.cats(src).isNotEmpty()) }
+    var recLoaded by remember { mutableStateOf(MusicCache.lists(recKey(src)) != null) }
     // 分类区：一级下标 + 组内二级下标。默认落在「语种 · 华语」（最大众的一档）
     val initGi = remember(cats) {
         cats.indexOfFirst { it.name == "语种" }.takeIf { it >= 0 } ?: 0
@@ -126,10 +140,19 @@ fun MusicScreen(
     var cards by remember { mutableStateOf<List<NasApi.Playlist>>(emptyList()) }
     var listLoading by remember { mutableStateOf(false) }
     var listErr by remember { mutableStateOf<String?>(null) }
+    // 翻页：切源/切分类都要从头算
+    var moreBusy by remember { mutableStateOf(false) }
+    var moreEnd by remember { mutableStateOf(false) }
+    var moreErr by remember { mutableStateOf<String?>(null) }
+    // 列表代数：换源 / 换分类都会清空 cards，但已经发出去的 loadMore
+    // 回来时仍会 append —— 代数对不上就丢掉，否则两个源的歌单会混成一排
+    var listSeq by remember { mutableIntStateOf(0) }
 
     // 搜索：顶栏最右那颗放大镜进来（页面通过 nav.withSearch 接管它）。
     // 交互和直播页一致 —— 整条顶栏让给输入框，内容区换成结果列表。
     var searching by remember { mutableStateOf(false) }
+    // 搜歌的数据源：八家都能选（后四家只有曲目搜索）
+    var searchSrc by remember { mutableStateOf(MusicSources.search.first().id) }
     var query by remember { mutableStateOf("") }
     var hits by remember { mutableStateOf<List<NasApi.Track>>(emptyList()) }
     var hitLoading by remember { mutableStateOf(false) }
@@ -137,56 +160,70 @@ fun MusicScreen(
     var hitSearched by remember { mutableStateOf(false) }
     // 输入框「向下」把焦点交给第一条结果：否则遥控器打完字出不来
     val firstHitFr = remember { androidx.compose.ui.focus.FocusRequester() }
+    // 搜索请求代数：只有最新一发能写 hits / hitSearched。
+    // 打字时上一发被取消，取消回来的空列表以前会被当成功，闪一下「没有找到」
+    var hitSeq by remember { mutableIntStateOf(0) }
 
-    // 防抖 400ms：曲库查询打在 NAS 上，逐字发会把结果刷成幻灯片
-    LaunchedEffect(query) {
+    // 防抖 400ms：曲库查询打在 NAS 上，逐字发会把结果刷成幻灯片。
+    // 换源也要立刻重搜，否则屏上还是上一个源的结果
+    LaunchedEffect(query, searchSrc) {
         val kw = query.trim()
+        val seq = ++hitSeq
         if (kw.isEmpty()) {
             hits = emptyList()
             hitSearched = false
             hitErr = null
+            hitLoading = false
             return@LaunchedEffect
         }
         delay(400)
         hitLoading = true
         hitErr = null
-        runCatching { searchTracks(kw) }
-            .onSuccess {
-                hits = it
-                hitSearched = true
-            }
-            .onFailure {
-                hitErr = it.message
-                hitSearched = true
-            }
-        hitLoading = false
+        try {
+            val res = searchTracks(kw, searchSrc)
+            if (seq == hitSeq) hits = res
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // 取消不是「没搜到」：原样抛，别写 hitErr / hitSearched
+            throw e
+        } catch (e: Throwable) {
+            if (seq == hitSeq) hitErr = e.message ?: "网络错误"
+        }
+        if (seq == hitSeq) {
+            hitLoading = false
+            hitSearched = true
+        }
     }
 
     val group = cats.getOrNull(gi)
     val subs = group?.subs.orEmpty()
     val sub = subs.getOrNull(si)
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(src) {
         if (cats.isNotEmpty()) {
             catsLoaded = true
             return@LaunchedEffect
         }
-        runCatching { loadCats().collect { cats = MusicCache.putCats(it) } }
+        runCatching { loadCats(src).collect { cats = MusicCache.putCats(src, it) } }
         catsLoaded = true
     }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(src) {
         if (rec.isNotEmpty()) {
             recLoaded = true
             return@LaunchedEffect
         }
-        runCatching { loadPlaylists("").collect { rec = MusicCache.putLists(REC_KEY, it) } }
+        runCatching { loadPlaylists(src, "").collect { rec = MusicCache.putLists(recKey(src), it) } }
         recLoaded = true
     }
     // 二级分类变化才重新拉。命中缓存立刻出内容，不闪骨架
-    LaunchedEffect(sub?.id) {
+    LaunchedEffect(src, sub?.id) {
         val id = sub?.id ?: return@LaunchedEffect
+        val key = listKey(src, id)
+        listSeq += 1
+        moreBusy = false
+        moreEnd = false
+        moreErr = null
         listErr = null
-        MusicCache.lists(id)?.let {
+        MusicCache.lists(key)?.let {
             cards = it
             listLoading = false
             return@LaunchedEffect
@@ -194,13 +231,62 @@ fun MusicScreen(
         listLoading = true
         cards = emptyList()
         runCatching {
-            loadPlaylists(id).collect { p ->
+            loadPlaylists(src, id).collect { p ->
                 // 第一发通常是磁盘缓存：立刻撤骨架，后面源站到了再替换
-                cards = MusicCache.putLists(id, p)
+                cards = MusicCache.putLists(key, p)
                 listLoading = false
             }
         }.onFailure { listErr = it.message }
         listLoading = false
+    }
+
+    /** 换源：分类树、推荐、卡片全都不作数，等新源的数据回来 */
+    fun switchSrc(id: String) {
+        srcOpen = false
+        if (id == src) return
+        src = id
+        listSeq += 1
+        cats = emptyList()
+        catsLoaded = false
+        rec = emptyList()
+        recLoaded = false
+        cards = emptyList()
+        listLoading = true
+        listErr = null
+        moreBusy = false
+        moreEnd = false
+        moreErr = null
+    }
+
+    /** 翻页：offset 用屏上已有条数 */
+    fun loadMore() {
+        if (moreBusy || moreEnd) return
+        val id = sub?.id ?: return
+        val base = cards.size
+        if (base == 0) return
+        // 记下发请求时的列表身份：回来时代数或源/分类变了，这批就不能再拼进去
+        val seq = listSeq
+        val srcAt = src
+        moreBusy = true
+        moreErr = null
+        scope.launch {
+            runCatching { loadMorePlaylists(srcAt, id, base, pageSize) }
+                .onSuccess { got ->
+                    // 这里要读「现在」的选中分类（state 读的是最新值），
+                    // 不能用外面捕获的 sub —— 那是发请求时那一帧的旧对象
+                    val curSub = cats.getOrNull(gi)?.subs?.getOrNull(si)?.id
+                    if (seq != listSeq || src != srcAt || curSub != id) return@onSuccess
+                    val seen = cards.mapTo(HashSet()) { it.id }
+                    val add = got.filter { it.id !in seen }
+                    if (add.isEmpty()) moreEnd = true
+                    else cards = MusicCache.putLists(listKey(srcAt, id), cards + add)
+                }
+                .onFailure {
+                    if (seq != listSeq) return@onFailure
+                    moreErr = it.message ?: "网络错误"
+                }
+            if (seq == listSeq) moreBusy = false
+        }
     }
 
 
@@ -256,6 +342,18 @@ fun MusicScreen(
         }
 
         if (searching) {
+            // 搜歌也有数据源：八家都能选，后四家只在这里出现。
+            // 遥控器上下：这一行 → 结果列表
+            SubChips(MusicSources.search.map { it.label }, MusicSources.search.indexOfFirst { it.id == searchSrc }.coerceAtLeast(0)) { i ->
+                val id = MusicSources.search[i].id
+                if (id != searchSrc) {
+                    searchSrc = id
+                    // 换源后旧结果不能留着，否则看着像切源没生效
+                    hits = emptyList()
+                    hitSearched = false
+                    hitErr = null
+                }
+            }
             HitList(
                 query = query,
                 hits = hits,
@@ -289,10 +387,40 @@ fun MusicScreen(
                 item(span = { GridItemSpan(maxLineSpan) }) { EmptyMusic(onOpenSettings) }
             } else {
                 // ── 推荐歌单 ──
-                if (rec.isNotEmpty()) {
+                // 数据源不单独占一行：并进「推荐歌单」这条标题行的末尾，
+                // 平时只有一颗小标签，按 OK 就地展开四个选项（不换行、不把内容顶下去）
+                if (rec.isNotEmpty() || !recLoaded) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
-                        SectionHead("推荐歌单", "编辑挑的，点开就是整张歌单")
+                        Row(
+                            Modifier.fillMaxWidth().padding(bottom = TvSpace.s8),
+                            verticalAlignment = Alignment.Bottom,
+                        ) {
+                            Text("推荐歌单", style = ProomType.title, color = ProomColor.text)
+                            Spacer(Modifier.width(TvSpace.s8))
+                            Text(
+                                "编辑挑的，点开就是整张歌单",
+                                style = ProomType.label,
+                                color = ProomColor.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .padding(bottom = TvSpace.s4)
+                                    .weight(1f, fill = false),
+                            )
+                            Spacer(Modifier.width(TvSpace.s16))
+                            SrcSwitch(
+                                current = src,
+                                open = srcOpen,
+                                onToggle = { srcOpen = !srcOpen },
+                                onPick = { id ->
+                                    srcOpen = false
+                                    switchSrc(id)
+                                },
+                            )
+                        }
                     }
+                }
+                if (rec.isNotEmpty()) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         // 横滑要通栏：网格给了 20dp 内边距，这里抵消掉
                         LazyRow(
@@ -341,6 +469,19 @@ fun MusicScreen(
                     }
 
                     else -> items(cards) { p -> PlCard(p) { onOpenPlaylist(p) } }
+                }
+
+                // ── 翻页 ──
+                // 没有「还有没有下一页」的字段：取回空就是到底了
+                if (cards.isNotEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        MoreBar(
+                            busy = moreBusy,
+                            end = moreEnd,
+                            err = moreErr,
+                            onMore = ::loadMore,
+                        )
+                    }
                 }
             }
         }
@@ -440,6 +581,107 @@ private fun GroupTabs(names: List<String>, current: Int, onSelect: (Int) -> Unit
                         .width(if (on) TvSpace.s20 else 0.dp)
                         .clip(RoundedCornerShape(ProomShape.xs))
                         .background(ProomColor.accent)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 数据源选择。
+ *
+ * 不单独占一行：挂在「推荐歌单」这条标题行的末尾，平时只有一颗 40dp 的小标签，
+ * 按 OK 就地把它换成四个选项 —— 行高不变，下面的封面不会跟着往下跳。
+ * 焦点必须自己接：展开时送到当前那一项，选完还回标签；否则元素一换焦点就丢了，
+ * 遥控器会莫名其妙跳回顶部的导航条。
+ */
+@Composable
+private fun SrcSwitch(
+    current: String,
+    open: Boolean,
+    onToggle: () -> Unit,
+    onPick: (String) -> Unit,
+) {
+    val tagFr = remember { FocusRequester() }
+    val optFr = remember { FocusRequester() }
+    // 只有「展开 → 收起」这一下才把焦点抢回标签；
+    // 进页面时 open 也是 false，那时的抢焦点会把导航条上的焦点拽走
+    var wasOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(open) {
+        if (open) {
+            runCatching { optFr.requestFocus() }
+            wasOpen = true
+        } else if (wasOpen) {
+            runCatching { tagFr.requestFocus() }
+        }
+    }
+
+    val shape = RoundedCornerShape(ProomShape.sm)
+    if (!open) {
+        Row(
+            Modifier
+                .height(40.dp)
+                .focusRequester(tagFr)
+                // 原来手写的「数据源 全部 ▾」独占一行，收进标题行后靠这颗标签指认当前源
+                .tvFocusRing(shape, ringWidth = 2.dp, zoom = 1f, inset = true)
+                .clip(shape)
+                .background(ProomColor.surface)
+                .clickable(onClick = onToggle)
+                .padding(horizontal = TvSpace.s16),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                MusicSources.label(current),
+                style = ProomType.meta,
+                fontWeight = FontWeight.SemiBold,
+                color = ProomColor.text,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Spacer(Modifier.width(TvSpace.s8))
+            // 10×6 的小三角，只用作「可以按开」的暗示
+            Canvas(Modifier.size(width = 10.dp, height = 6.dp)) {
+                val p = Path().apply {
+                    moveTo(0f, 0f)
+                    lineTo(size.width, 0f)
+                    lineTo(size.width / 2f, size.height)
+                    close()
+                }
+                drawPath(p, ProomColor.muted)
+            }
+        }
+        return
+    }
+
+    val sel = MusicSources.discovery.indexOfFirst { it.id == current }.coerceAtLeast(0)
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(TvSpace.s8),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        MusicSources.discovery.forEachIndexed { i, s ->
+            val on = i == sel
+            Box(
+                Modifier
+                    .height(40.dp)
+                    .then(if (on) Modifier.focusRequester(optFr) else Modifier)
+                    .tvFocusRing(shape, ringWidth = 2.dp, zoom = 1f, inset = true)
+                    .clip(shape)
+                    .background(if (on) ProomColor.accentSoft else ProomColor.surface)
+                    .then(
+                        if (on) Modifier.border(1.dp, ProomColor.accent.copy(alpha = 0.55f), shape)
+                        else Modifier
+                    )
+                    .clickable { onPick(s.id) }
+                    .padding(horizontal = TvSpace.s16),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    s.label,
+                    style = ProomType.label,
+                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (on) ProomColor.accent else ProomColor.dim,
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
         }
@@ -610,21 +852,24 @@ private fun CoverBox(p: NasApi.Playlist, width: Dp?) {
                 )
         )
         // 角标只放「多少首」：播放量在封面下面那行 meta 里已经有了，
-        // 同一个数字在一张卡上出现两次是干扰
-        Text(
-            "${p.count} 首",
-            color = Color.White.copy(alpha = 0.92f),
-            style = ProomType.label,
-            fontWeight = FontWeight.Medium,
-            // 放右上角：歌单封面几乎都是模板图、文字压在中间偏下，
-            // 角标放左下会直接糊在人家的标题上
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(TvSpace.s8)
-                .clip(RoundedCornerShape(ProomShape.xs))
-                .background(Color.Black.copy(alpha = 0.32f))
-                .padding(horizontal = TvSpace.s8, vertical = TvSpace.s4),
-        )
+        // 同一个数字在一张卡上出现两次是干扰。
+        // 0 首不画：QQ 的分类接口不回曲目数，画出来就是满屏「0 首」
+        if (p.count > 0) {
+            Text(
+                "${p.count} 首",
+                color = Color.White.copy(alpha = 0.92f),
+                style = ProomType.label,
+                fontWeight = FontWeight.Medium,
+                // 放右上角：歌单封面几乎都是模板图、文字压在中间偏下，
+                // 角标放左下会直接糊在人家的标题上
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(TvSpace.s8)
+                    .clip(RoundedCornerShape(ProomShape.xs))
+                    .background(Color.Black.copy(alpha = 0.32f))
+                    .padding(horizontal = TvSpace.s8, vertical = TvSpace.s4),
+            )
+        }
     }
 }
 
@@ -714,6 +959,35 @@ private fun ListHint(title: String, desc: String) {
         if (desc.isNotBlank()) {
             Spacer(Modifier.height(TvSpace.s8))
             Text(desc, style = ProomType.label, color = ProomColor.muted, maxLines = 2)
+        }
+    }
+}
+
+/* ───────────────────── 翻页 ───────────────────── */
+
+/**
+ * 分类歌单底部的翻页条。
+ *
+ * 遥控器要有一颗能停下来的按钮：自动触底加载在电视上不受控（一路按下去
+ * 会连翻好几页），给按钮还能顺便显示「没有更多了」。
+ */
+@Composable
+private fun MoreBar(busy: Boolean, end: Boolean, err: String?, onMore: () -> Unit) {
+    Box(
+        Modifier.fillMaxWidth().padding(vertical = TvSpace.s16),
+        contentAlignment = Alignment.Center,
+    ) {
+        when {
+            busy -> Text("正在加载…", style = ProomType.label, color = ProomColor.muted)
+            err != null -> com.projectionroom.ui.component.TvPillButton(
+                text = "加载失败，点这里重试",
+                onClick = onMore,
+            )
+            end -> Text("没有更多了", style = ProomType.label, color = ProomColor.muted)
+            else -> com.projectionroom.ui.component.TvPillButton(
+                text = "加载更多",
+                onClick = onMore,
+            )
         }
     }
 }
@@ -863,8 +1137,11 @@ private fun HitRow(
     }
 }
 
-/** 推荐歌单在缓存里的 key（分类 id 都是数字，不会撞） */
-private const val REC_KEY = "__rec__"
+/** 推荐歌单在缓存里的 key。必须带源，否则切到 QQ 会先闪一下网易那份 */
+private fun recKey(src: String): String = "__rec__:" + MusicSources.keyOf(src)
+
+/** 分类歌单的 key：源 + 分类 id（不同源的类目 id 可能撞号，所以源要前缀） */
+private fun listKey(src: String, cat: String): String = MusicSources.keyOf(src) + ":" + cat
 
 /**
  * 歌单列表的进程内缓存。
@@ -872,24 +1149,24 @@ private const val REC_KEY = "__rec__"
  * 只是省掉「切 tab 回来重新请求 + 闪骨架」的开销，5 分钟 TTL。
  */
 private object MusicCache {
-    private var cats: List<NasApi.MusicCatGroup> = emptyList()
-    private var catsMark = kotlin.time.TimeSource.Monotonic.markNow()
+    private val cats = mutableMapOf<String, Pair<List<NasApi.MusicCatGroup>, kotlin.time.TimeMark>>()
     private val lists = mutableMapOf<String, Pair<List<NasApi.Playlist>, kotlin.time.TimeMark>>()
 
-    fun cats(): List<NasApi.MusicCatGroup> =
-        cats.takeIf { catsMark.elapsedNow() < 5.minutes }.orEmpty()
+    fun cats(src: String): List<NasApi.MusicCatGroup> {
+        val k = MusicSources.keyOf(src)
+        return cats[k]?.takeIf { it.second.elapsedNow() < 5.minutes }?.first.orEmpty()
+    }
 
-    fun putCats(v: List<NasApi.MusicCatGroup>): List<NasApi.MusicCatGroup> {
-        cats = v
-        catsMark = kotlin.time.TimeSource.Monotonic.markNow()
+    fun putCats(src: String, v: List<NasApi.MusicCatGroup>): List<NasApi.MusicCatGroup> {
+        cats[MusicSources.keyOf(src)] = v to kotlin.time.TimeSource.Monotonic.markNow()
         return v
     }
 
-    fun lists(cat: String): List<NasApi.Playlist>? =
-        lists[cat]?.takeIf { it.second.elapsedNow() < 5.minutes }?.first
+    fun lists(key: String): List<NasApi.Playlist>? =
+        lists[key]?.takeIf { it.second.elapsedNow() < 5.minutes }?.first
 
-    fun putLists(cat: String, v: List<NasApi.Playlist>): List<NasApi.Playlist> {
-        lists[cat] = v to kotlin.time.TimeSource.Monotonic.markNow()
+    fun putLists(key: String, v: List<NasApi.Playlist>): List<NasApi.Playlist> {
+        lists[key] = v to kotlin.time.TimeSource.Monotonic.markNow()
         return v
     }
 }

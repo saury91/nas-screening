@@ -90,6 +90,8 @@ def _parse_xml(txt):
             "vod_lang": t("lang"),
             "vod_score": t("score"),
             "vod_content": t("des") or t("content"),
+            # <last> 是 MacCMS XML 的更新时刻，部分站写成 <time>；两个都收
+            "vod_time": t("last") or t("time"),
             "vod_play_url": "$$$".join(play),
         })
     return out
@@ -200,6 +202,8 @@ def _mk_items(site, d):
                 "eps": eps,
                 "count": len(eps),
                 "remarks": (v.get("vod_remarks") or "").strip(),
+                # 更新时间：分类浏览按它排序，vod_time_add 是建库时间，兜底用
+                "time": str(v.get("vod_time") or v.get("vod_time_add") or "").strip(),
             }
             rec.update(_row_meta(v))
             out.append(rec)

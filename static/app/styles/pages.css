@@ -627,6 +627,24 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border:0;border-radiu
 .mresults .tracklist{max-width:860px}
 .mresults .track.has-art{grid-template-columns:30px 38px minmax(0,1fr) minmax(0,180px) 52px;
   gap:12px;padding:7px 8px;border-radius:10px}
+/* 音乐首页的精选曲目：封面 + 歌名 + 歌手，不带时长列 */
+#m-online-sections .track.has-art{grid-template-columns:30px 38px minmax(0,1fr) minmax(0,220px);
+  gap:12px;padding:7px 8px;border-radius:10px}
+/* 精选区：标题在左，几个 tab 横向并排，播放在最右 */
+.sec-head{flex-wrap:wrap;gap:10px 14px}
+.sec-tabs{display:flex;gap:8px;flex-wrap:wrap}
+.sec-tab{flex:none}
+/* 数据源切换：推荐/精选/分类/搜索四处共用，样式跟分类 chip 一致 */
+.src-tabs{display:flex;gap:7px;flex-wrap:wrap;align-items:center}
+@media (max-width:720px){
+  .src-tabs{flex-wrap:nowrap;overflow-x:auto;max-width:100%;padding-bottom:2px}
+}
+@media (max-width:720px){
+  #m-online-sections .track.has-art{grid-template-columns:24px 32px minmax(0,1fr)}
+  #m-online-sections .t-artist{display:none}
+  .sec-head .spacer{display:none}
+  .sec-tabs{order:3;width:100%;flex-wrap:nowrap;overflow-x:auto;padding-bottom:2px}
+}
 .t-art{width:34px;height:34px;border-radius:7px;overflow:hidden;flex:none;
   background:linear-gradient(140deg,#2a2340,#15131a);display:block}
 .t-art img{width:100%;height:100%;object-fit:cover;display:block}

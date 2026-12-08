@@ -9,7 +9,9 @@
 
 const DB = 'proom-offline';
 const STORE = 'kv';
-const VERSION = 1;
+// 缓存结构变化（例如音乐推荐从虚拟歌单换成真歌单）时 +1，升级时清空旧数据，
+// 否则升级后第一屏还是旧内容，用户会以为改动没生效。
+const VERSION = 3;
 
 let offline = false;
 let dbp = null;
@@ -20,7 +22,10 @@ function openDB() {
     const req = indexedDB.open(DB, VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
-      if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);
+      const store = db.objectStoreNames.contains(STORE)
+        ? req.transaction.objectStore(STORE)
+        : db.createObjectStore(STORE);
+      store.clear();
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);

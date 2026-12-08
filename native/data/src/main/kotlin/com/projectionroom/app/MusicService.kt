@@ -56,6 +56,9 @@ class MusicService : Service() {
         private const val CHANNEL = "proom_music"
         private const val NOTIF_ID = 0x4D01
 
+        /** 封面解码的目标边长：通知栏大图最大也就几百 px，再大纯属浪费内存 */
+        private const val TARGET_COVER_PX = 512
+
         /** 封面 CDN 会挑 UA，和 MusicBox 保持一致 */
         private const val UA =
             "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) " +
@@ -111,7 +114,7 @@ class MusicService : Service() {
                 override fun onSkipToNext() = MusicBox.next()
                 override fun onSkipToPrevious() = MusicBox.prev()
                 override fun onSeekTo(pos: Long) = MusicBox.seek(pos)
-                override fun onStop() = stopSelf()
+                override fun onStop() = stopPlayback()
                 override fun onCustomAction(action: String?, extras: android.os.Bundle?) {
                     when (action) {
                         ACTION_REPEAT -> MusicBox.cycleRepeat()
@@ -132,8 +135,7 @@ class MusicService : Service() {
             ACTION_REPEAT -> MusicBox.cycleRepeat()
             ACTION_FAV -> MusicBox.toggleFav()
             ACTION_STOP -> {
-                MusicBox.stop()
-                stopSelf()
+                stopPlayback()
                 return START_NOT_STICKY
             }
         }
@@ -145,6 +147,19 @@ class MusicService : Service() {
         }
         sync()
         return START_STICKY
+    }
+
+    /**
+     * 结束播放并收掉服务（通知栏「停止」和 MediaSession 的 onStop 共用）。
+     *
+     * Android 13+ 用户划掉媒体通知时系统只发 onStop：服务随即被销毁，而 ExoPlayer
+     * 还挂在 [MusicBox] 上继续出声，通知/锁屏/耳机键这些控制入口却全没了。
+     * 所以这里必须先停播清状态再 stopSelf。
+     * [MusicBox.stop] 只改播放状态、不会回调到本类的 onStop，没有递归风险。
+     */
+    private fun stopPlayback() {
+        MusicBox.stop()
+        stopSelf()
     }
 
     private fun sync() {
@@ -344,18 +359,32 @@ class MusicService : Service() {
      * 拿 imageLoader 要绕一圈，为一张 54dp 的图不值当。
      */
     private fun coverFor(track: com.projectionroom.ui.music.MusicTrack) {
-        if (track.cover.isBlank() || coverFor == track.id) return
-        coverFor = track.id
-        cover = null
+        // 换歌先作废旧封面：留着上一首的图，通知栏会把新歌认成上一首
+        if (coverFor != track.id) {
+            coverFor = track.id
+            cover = null
+        }
+        if (track.cover.isBlank()) return
         val id = track.id
         val url = track.cover
         Thread {
             val bmp = runCatching {
-                val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-                c.connectTimeout = 8_000
-                c.readTimeout = 8_000
-                c.setRequestProperty("User-Agent", UA)
-                c.inputStream.use { BitmapFactory.decodeStream(it) }
+                // 先只读尺寸再按 2 的幂采样：整图解码再复制一张同尺寸 ARGB_8888，
+                // 一张 4000×4000 的封面就是 128MB，通知栏只要 512 级别的图
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                openCover(url).inputStream.use { BitmapFactory.decodeStream(it, null, bounds) }
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                    null
+                } else {
+                    var sample = 1
+                    while (bounds.outWidth / (sample * 2) >= TARGET_COVER_PX &&
+                        bounds.outHeight / (sample * 2) >= TARGET_COVER_PX
+                    ) {
+                        sample *= 2
+                    }
+                    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                    openCover(url).inputStream.use { BitmapFactory.decodeStream(it, null, opts) }
+                }
             }.getOrNull() ?: return@Thread
             val rounded = runCatching { round(bmp, 8f * resources.displayMetrics.density) }
                 .getOrDefault(bmp)
@@ -369,6 +398,14 @@ class MusicService : Service() {
             }
         }.start()
     }
+
+    /** 封面请求：CDN 挑 UA，两遍解码（先尺寸后采样）各要一条连接 */
+    private fun openCover(url: String): java.net.HttpURLConnection =
+        (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+            connectTimeout = 8_000
+            readTimeout = 8_000
+            setRequestProperty("User-Agent", UA)
+        }
 
     private fun round(src: Bitmap, radius: Float): Bitmap {
         val size = minOf(src.width, src.height)

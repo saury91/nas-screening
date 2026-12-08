@@ -306,6 +306,8 @@ export function openPlayer(item, { si = 0, ei = 0, position = 0, isLive = false,
     if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
     return;
   }
+  clearTimeout(endedTimer);
+  endedTimer = null;
   closePlayer(true);
   state = { item, si: Math.min(si, item.sources.length - 1), ei, isLive,
             position, key: key || item.name };
@@ -569,6 +571,12 @@ function redrawSub(focusSel) {
   }
 }
 
+// 具名：closePlayer 里要成对移除。匿名箭头函数摘不掉，反复进出播放器会越积越多
+function onSeekKeyUp(e) {
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') stopSeekHold();
+}
+function onWinBlur() { stopSeekHold(); }
+
 function bindUI() {
   $('#pl-close').onclick = () => closePlayer();
   $('#pl-side-close').onclick = () => toggleSide(false);
@@ -595,10 +603,8 @@ function bindUI() {
 
   $('.pl-stage')?.addEventListener('pointerdown', pingChrome, true);
   document.addEventListener('keydown', onKeys, true);
-  document.addEventListener('keyup', (e) => {
-    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') stopSeekHold();
-  }, true);
-  document.addEventListener('blur', () => stopSeekHold());
+  document.addEventListener('keyup', onSeekKeyUp, true);
+  document.addEventListener('blur', onWinBlur);
   document.addEventListener('mousemove', pingChrome);
   document.addEventListener('app:escape', onEscape);
 }
@@ -614,6 +620,16 @@ function onEscape(e) {
   if (e.detail) e.detail.handled = true;
 }
 
+/** 焦点落在按钮/可聚焦控件上时，Space/Enter 归它们自己（点按钮不该顺带暂停） */
+function focusedControl() {
+  const el = document.activeElement;
+  if (!el || el === document.body) return false;
+  if (el.isContentEditable) return true;
+  if (/^(BUTTON|A|SELECT)$/.test(el.tagName)) return true;
+  if (el.hasAttribute('data-focus')) return true;
+  return el.getAttribute('role') === 'button';
+}
+
 function onKeys(e) {
   if (!state) return;
   // 电视遥控器没有 mousemove：任何一次按键都当成"用户还在操作"
@@ -627,13 +643,18 @@ function onKeys(e) {
   const tag = document.activeElement.tagName;
   if (/INPUT|TEXTAREA/.test(tag)) return;
 
-  if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); art && art.toggle(); }
+  // 侧栏打开时方向键归焦点系统：想选线路时不该在拖进度
+  const panelOpen = $('#pl-side')?.classList.contains('open');
+
+  // 焦点在按钮/侧栏上时，Space/Enter 是「确认」：再顺手暂停视频就成了误操作
+  if ((e.key === ' ' || e.key === 'Enter') && !panelOpen && !focusedControl()) {
+    e.preventDefault();
+    art && art.toggle();
+  }
   if (e.key.toLowerCase() === 'f') { e.preventDefault(); toggleFullscreen(); }
   if (e.key === 'PageUp') { e.preventDefault(); step(-1); }
   if (e.key === 'PageDown') { e.preventDefault(); step(1); }
 
-  // 侧栏打开时方向键归焦点系统：想选线路时不该在拖进度
-  const panelOpen = $('#pl-side')?.classList.contains('open');
   if (panelOpen && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return;
 
   if (e.key === 'ArrowUp') { e.preventDefault(); }                    // 叫出控制层
@@ -717,6 +738,11 @@ function showSeekOsd(acc, target) {
 let visTimer = null;
 let audioOnlySince = 0;
 let audioOnlyWarned = false;
+/** 关播放器/销毁实例都要停：否则定时器每秒还在找已经没了的 .pl-stage */
+function stopVisWatch() {
+  clearInterval(visTimer);
+  visTimer = null;
+}
 function watchVideoVisible() {
   clearInterval(visTimer);
   visTimer = setInterval(() => {
@@ -786,14 +812,21 @@ function step(dir) {
 }
 
 // 播完自动接下一集：追剧时最常用的一次点击，不该让用户自己找
+let endedTimer = null;
 function onEnded() {
   if (!state || state.isLive || switching) return;
   const src = currentSource();
   if (state.ei + 1 >= src.eps.length) return;
   const nxt = src.eps[state.ei + 1];
   toast('即将播放 · ' + (nxt.name || '下一集'));
-  setTimeout(() => {
+  // 记下发起时是哪一集：这 1.2 秒里用户可能已经手动选集/换线路，
+  // 不校验就会在这之上再跳一集，变成连跳两集
+  const fromEi = state.ei;
+  clearTimeout(endedTimer);
+  endedTimer = setTimeout(() => {
+    endedTimer = null;
     if (!state || state.isLive) return;
+    if (state.ei !== fromEi) return;
     if (state.ei + 1 < currentSource().eps.length) switchEp(state.ei + 1);
   }, 1200);
 }
@@ -823,6 +856,8 @@ function autoNextLine() {
 }
 
 function switchEp(ei) {
+  clearTimeout(endedTimer);
+  endedTimer = null;
   const src = currentSource();
   const next = Math.max(0, Math.min(ei, src.eps.length - 1));
   if (next === state.ei) return;
@@ -842,6 +877,9 @@ function switchEp(ei) {
 
 function switchLine(si, keepEp = false) {
   if (si === state.si) return;
+  // 手动换线路也是「用户已经自己决定了播什么」：待触发的自动连播同样要停
+  clearTimeout(endedTimer);
+  endedTimer = null;
   const body = $('#pl-side-body');
   const scrolled = body ? body.scrollTop : 0;
   const prevEi = state.ei;
@@ -1305,6 +1343,10 @@ let switchTimer = null;
 
 function wireClickGesture(host) {
   if (!host) return;
+  // 错误页的「重试」会复用同一个 #art-host：再绑一次，单击就会被当成双击
+  // （进全屏 + 播放状态回滚）。打标记保证一个 host 只绑一次。
+  if (host.dataset.clickWired) return;
+  host.dataset.clickWired = '1';
   host.addEventListener('click', e => {
     const v = art && art.video;
     if (!v || e.target !== v) return;          // 控制栏、浮层不接管
@@ -1352,6 +1394,13 @@ function applyClickGesture() {
   A.DBCLICK_FULLSCREEN = false;    // 内置全屏关掉，用整层全屏
 }
 
+/** 切源前先摘掉旧 hls 实例：留着它还会继续拉旧线路的分片，失败时抛 fatal ERROR 会把人甩到别的线路 */
+function destroyHls() {
+  if (!art || !art.hls) return;
+  try { art.hls.destroy(); } catch (e) { /* 已经停了 */ }
+  art.hls = null;
+}
+
 function playUrl(url, position) {
   const stale = $('.pl-err');
   if (stale) stale.remove();
@@ -1374,6 +1423,8 @@ function playUrl(url, position) {
   const isM3u8 = isHlsUrl(url);
   const src = isM3u8 ? withBase('/api/proxy?u=' + encodeURIComponent(url)) : url;
   try {
+    // 从 m3u8 换到 mp4/直链时旧实例不会自己退场，必须先摘掉
+    destroyHls();
     art.type = isM3u8 ? 'm3u8' : '';
     art.switchUrl(src);
     if (position > 4) art.currentTime = position;
@@ -1393,6 +1444,7 @@ function endSwitch() {
 function destroyArt() {
   endSwitch();
   stopStallWatch();
+  stopVisWatch();
   if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
   // 播放器实例没了，字幕的 blob URL 就该释放：不释放会在内存里留到刷新页面
   clearSubtitle(false);
@@ -1453,6 +1505,10 @@ async function saveProgress(force = false) {
 }
 
 export function closePlayer(silent = false) {
+  // 关掉后 1.2 秒内又开新片：自动连播的定时器必须停，否则新片会从第 2 集开始
+  clearTimeout(endedTimer);
+  endedTimer = null;
+  stopVisWatch();
   if (!state) return;
   // 退出播放器还原竖屏（手机）
   try { window.ProomNative?.setLandscape?.(false); } catch (e) {}
@@ -1468,6 +1524,8 @@ export function closePlayer(silent = false) {
   saveProgress(true);
   destroyArt();
   document.removeEventListener('keydown', onKeys, true);
+  document.removeEventListener('keyup', onSeekKeyUp, true);
+  document.removeEventListener('blur', onWinBlur);
   document.removeEventListener('mousemove', pingChrome);
   document.removeEventListener('app:escape', onEscape);
   clearTimeout(pingChrome.t);

@@ -258,7 +258,7 @@ TV 首次安装需允许「安装未知应用」。
 
 1. **导入片源**：控制台 → 片源管理，粘贴 TVBox 配置地址批量导入。
 2. **导入直播**：控制台 → 直播源，填写候选源地址，之后每日自动抓取、合并、探活。
-3. **接入音乐**（可选）：本地目录或 Navidrome / Airsonic / Gonic；在线歌单与搜索需自备接口。
+3. **接入音乐**（可选）：本地目录或 Navidrome / Airsonic / Gonic；在线歌单与搜索可接入自备的 Meting 风格接口，或按 §8.1 启动 musicdl adapter。
 
 导入自备数据有三种方式：
 
@@ -307,6 +307,106 @@ DB_PATH=/data/media.db SEED_FILE=/data/seed.json python3 app.py
 
 以上变量也可写入仓库根目录的 `.env`，`app.py` 启动时自动读取（不覆盖已存在的环境变量）。
 
+### 8.1 可选：musicdl 在线音源适配层（个人自用）
+
+`musicdl` 是 CharlesPikachu 的 Python 下载/解析库，不是 HTTP 服务。仓库提供 `musicdl-adapter/`，把它包成当前项目已经支持的 Meting 风格接口；Web、手机、TV 三端共用，APK 不需要内置任何音源代码。
+
+```bash
+python3 -m venv musicdl-adapter/.venv
+source musicdl-adapter/.venv/bin/activate
+pip install -r musicdl-adapter/requirements.txt
+python3 musicdl-adapter/app.py
+```
+
+默认只监听 `127.0.0.1:8078`。手机/TV 也要用时改成 `MUSICDL_ADAPTER_HOST=0.0.0.0`；adapter 自身无鉴权，只放内网，需要公网时请在反代上加鉴权。若前面有反代，设置 `MUSICDL_PUBLIC_BASE=https://你的域名`，否则封面与播放地址会反代错。
+
+歌单目录放在 `~/.config/nas-screening/musicdl-playlists.json`，例如：
+
+```json
+[
+  {"name": "我的网易歌单", "url": "https://music.163.com/playlist?id=123456", "category": "我的歌单"}
+]
+```
+
+然后在 NAS 启动时指向 adapter（或写入设置页导出的 `seed.json.music`，二者都会进入配置包）：
+
+```bash
+MUSICBOX_API=http://<adapter 地址>:8078 \
+LYRIC_API=http://<adapter 地址>:8078/lyric \
+python3 app.py
+```
+
+`music.api` 随 `/api/config/bundle` 下发给手机/TV，改完地址后 App 下次同步配置即生效。Web 的 `/api/music/*` 也走同一个 adapter。
+
+注意：Web 的音频流代理硬拒绝 `127.0.0.1`，即使设了 `PROXY_ALLOW_PRIVATE=1` 也不行。adapter 和 Web 跑在同一台机器时，`MUSICBOX_API` 要填本机局域网地址（如 `http://192.168.0.48:8078`），adapter 用 `MUSICDL_ADAPTER_HOST=0.0.0.0` 监听，主服务加 `PROXY_ALLOW_PRIVATE=1`。
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `MUSICDL_ADAPTER_HOST` | `127.0.0.1` | 监听地址；手机/TV 访问时设 `0.0.0.0` |
+| `MUSICDL_ADAPTER_PORT` | `8078` | 监听端口 |
+| `MUSICDL_PUBLIC_BASE` | 空 | 反代后的对外前缀，影响封面/播放地址生成 |
+| `MUSICDL_SOURCES` | `MiguMusicClient,BilibiliMusicClient,StreetVoiceMusicClient,BuguyyMusicClient,GequkeMusicClient,GequhaiMusicClient,SgogoMusicClient,XMFWAVMusicClient,YinyuedaoMusicClient,QianqianMusicClient,JamendoMusicClient,LeedodoMusicClient` | 启用的 musicdl 音源，逗号分隔；搜索时并行合并，不是取第一个返回的 |
+| `MUSICDL_SEARCH_SKIP` | `NeteaseMusicClient,QQMusicClient,FangpiMusicClient` | 不参与多源合并搜索的客户端；网易/QQ 由原生接口负责，Fangpi 单次要 17 秒。设空则全部参与 |
+| `MUSICDL_SEARCH_SIZE` | `12` | 每个音源每次搜索取几条 |
+| `MUSICDL_SEARCH_TIMEOUT` | `12` | 一次搜索的总超时（秒），需小于 Web 后端 15 秒上限 |
+| `MUSICDL_EXTRA_TIMEOUT` | `4` | 网易/波点出结果后，再等其余 musicdl 音源多久（秒） |
+| `MUSICDL_PLAYLIST_TIMEOUT` | `60` | 歌单解析超时（秒） |
+| `MUSICDL_DOWNLOAD_TIMEOUT` | `180` | 首次播放前下载超时（秒） |
+| `MUSICDL_VIRTUAL_PLAYLISTS` | `1` | 网易歌单接口不可用时，用内置关键词实时搜索生成兜底歌单；设 `0` 关闭 |
+| `MUSICDL_NETEASE_PLAYLISTS` | `1` | 歌单发现走网易公开接口（推荐歌单/分类/榜单/曲目），设 `0` 退回关键词搜索 |
+| `MUSICDL_NETEASE_API` | `https://music.163.com` | 网易公开接口地址，反代或镜像时改这里 |
+| `MUSICDL_NETEASE_TIMEOUT` | `10` | 网易接口单次请求超时（秒） |
+| `MUSICDL_SECTION_SIZE` | `30` | 「为你精选」每栏显示多少首 |
+| `MUSICDL_QQ_CHARTS` | `1` | 精选栏与推荐歌单接入 QQ 音乐公开接口；设 `0` 只用网易 |
+| `MUSICDL_QQ_API` | `https://u.y.qq.com/cgi-bin/musicu.fcg` | QQ 榜单与歌单详情接口地址 |
+| `MUSICDL_QQ_LEGACY` | `https://c.y.qq.com` | QQ 分类歌单列表接口地址 |
+| `MUSICDL_BODIAN` | `1` | 精选栏、推荐歌单、搜索接入波点音乐（酷我曲库）公开接口；设 `0` 只用网易和 QQ |
+| `MUSICDL_BODIAN_API` | `https://bd-api.kuwo.cn` | 波点公开接口地址 |
+| `MUSICDL_BODIAN_TIMEOUT` | `10` | 波点接口单次请求超时（秒） |
+| `MUSICDL_CACHE_DIR` | `~/.local/share/nas-screening/musicdl-adapter` | SQLite 注册表、音频与封面缓存；不要提交 |
+| `MUSICDL_PLAYLISTS` | `~/.config/nas-screening/musicdl-playlists.json` | 自建歌单目录 |
+| `MUSICDL_CLIENT_CFG` | `{}` | 传给 musicdl 各客户端的 JSON 配置，如 cookies、`search_size_per_source` |
+| `MUSICDL_ALLOW_PRIVATE_COVER` | 空 | 封面代理默认拒绝内网地址；确有内网封面时设为 `1` |
+
+首次播放某首歌时，adapter 会先把整曲下载到 `MUSICDL_CACHE_DIR/audio/` 再响应，后续播放与拖动进度都走本地文件（支持 HTTP Range）；如下载失败会退回直连上游音频地址。
+
+**音源状态**：`musicdl` 2.14.2 注册了 57 个客户端，2026-12 用关键词「晴天」逐个实测（单源 22 秒硬超时、每个独立子进程）的结果如下；上游接口随时会变，这张表只是默认值的事实依据，不是承诺：
+
+| 状态 | 客户端 |
+|---|---|
+| 默认启用（能出结果，且带可播放直链） | Migu、Bilibili、StreetVoice、Buguyy、Gequke、Gequhai、Sgogo、XMFWAV、Yinyuedao、Qianqian、Jamendo、Leedodo |
+| 能出结果，但默认不用 | Fangpi（17 秒）、QQ（15.5 秒，且匿名 `purl` 为空，只做发现）、Apple（不带 `media-user-token` 只回 30 秒试听片段）；Bodian 由原生接口接管，见下文 |
+| 实测 0 结果 | Audius、CCMixter、Deezer、FMA、FiveSing、GDStudio、HTQYY、ITunes、JBSou、JioSaavn、Joox、Kugou、Kuwo、LRTS、Lizhi、MGMP3、MOOV、MP3Juice、MyFreeMP3、Netease、OpenGameArt、Qobuz、Soda、SoundCloud、Spotify、Suno、TuneHub、TwoT58、WikimediaCommons、XiaoBai、Yinyueku |
+| 初始化需要 `quark_parser_config`（夸克网盘 cookie） | FiveSong、Heishan、KKWS、Xiageba |
+| 需要登录 cookie | TIDAL |
+| 请求超时 / 无法访问 | Gequbao、Mitu、Qingting、Ximalaya、YouTube |
+
+网易在 musicdl 侧显示 0 结果并不是接口坏了：它的网易客户端会为每条结果重试几十个第三方镜像，经常十几秒都不返回。本项目改成直读网易公开 JSON 接口（搜索、歌单、歌词、直链），所以默认不启用这个客户端。Buguyy / Gequke / Gequhai / Sgogo / Yinyuedao 不带 `quark_parser_config` 时只能下载 mp3，搜索和播放不受影响；要下无损再用 `MUSICDL_CLIENT_CFG` 传夸克网盘 cookie。想加别的客户端：把名字写进 `MUSICDL_SOURCES`（可用值见 `musicdl.modules.MusicClientBuilder.REGISTERED_MODULES`），需要 cookie 的同样用 `MUSICDL_CLIENT_CFG` 传入。
+
+**搜索**：一次搜索同时打多个平台，而不是「哪个源先返回就用哪个」。配额是网易 60%（公开搜索，秒回）、波点最多 80%、剩下 20% 由咪咕 / B 站 / StreetVoice / Buguyy / Gequke / Gequhai / Sgogo / XMFWAV / Yinyuedao / 千千 / Jamendo / Leedodo 并行补齐；每个音源最多贡献几条，避免手最快的源把结果占满。补充结果先排「精确同名 > 歌名包含关键词 > 其它」，再按「歌名 + 第一歌手」跨平台去重（同一首周杰伦不会因为三个源都返回就出现三次），并且只保留和关键词沾边的结果，避免「泰勒」被补出「扎西德勒」。网易/波点约 1 秒出结果，其余音源最多再等 `MUSICDL_EXTRA_TIMEOUT`（默认 4 秒），到点返回已经收到的部分；整段搜索仍受 `MUSICDL_SEARCH_TIMEOUT`（默认 12 秒，Web 后端上限 15 秒）约束。默认不参与搜索的源见 `MUSICDL_SEARCH_SKIP`。
+
+**歌单来源**：`musicdl` 没有公开的歌单发现接口（只能按 URL 解析歌单），所以歌单发现不走它，直接读网易、QQ、波点的公开接口（均无登录、明文 JSON）：
+
+- 网易：`/api/personalized/playlist` 取推荐歌单、`/api/playlist/list?cat=` 取分类歌单、`/api/v6/playlist/detail` 取榜单/歌单、`/api/v3/song/detail` 批量补曲目。
+- QQ：`musicToplist.ToplistInfoServer.GetDetail` 取榜单、`fcg_get_diss_by_tag.fcg` 取分类热门歌单、`music.srfDissInfo.DissInfo.CgiGetDiss` 一次取回整个歌单（实测 66 首）。QQ 歌单封面是 `http://qpic.y.qq.com`，和网易 CDN 一样必须升级成 https 才能取到。
+- 波点（酷我旗下）：`/api/service/home/bang` 取 20 个榜单、`/api/service/home/module?moduleId=2` 取「宝藏歌单库」、`/api/service/playlist/{id}/musicList` 翻页取曲目（实测单张 201 首）、`/api/search/music/list` 搜索。这组接口要带 `kuwotest` 签名（`md5(seed + path)`）和 `devid`/`qimei36` 头，签名算法见 `_bd_sign()`。
+
+推荐歌单在三个平台之间交替合并，所以首页一眼就能看出不是单源；三个平台都有真封面、真曲目数和真实播放量，点进去是完整的几十到几百首（例如网易热歌榜 200 首、QQ 歌单 66 首、波点歌单 201 首），而不是关键词搜出来的 12 首。
+
+**切换数据源**：「推荐歌单」「为你精选」「分类歌单」三处各有一行 chip（全部 / 网易 / QQ / 波点），点一下只拉该平台的数据。搜索结果那一行多四家：咪咕、B站、街声、千千——它们只有曲目搜索，没有歌单/榜单/分类，所以不出现在另外三块（避免切过去看到空栏目）。adapter 对应 `?src=` 参数，`all` 或省略就是原来的多源交替/合并：`/netease/playlist/recommend?src=`、`/netease/home/sections?src=`、`/netease/playlist/category?src=`、`/netease/search/song?src=`；`/getPlaylistCategory?src=` 返回该平台自己的分类树（网易是中文分类名，QQ 是官方 `categoryId`）。咪咕/B站/街声/千千走 musicdl 对应客户端做单源搜索，结果缓存 10 分钟。
+
+酷狗、酷我直连、汽水这几家虽然 musicdl 里注册了客户端，但实测搜索 0 条（酷狗要 40 多秒仍为空），所以没有放进 chip；酷我曲库实际是通过「波点」用的。Apple 没有 `media-user-token` 只回 30 秒试听，Spotify/TIDAL/Deezer 一类需要账号密钥，都不在默认音源里。
+
+**精选栏**：「为你精选」默认 4 栏，在三个平台之间交替：网易热歌榜、QQ热歌榜、波点多榜精选、网易飙升榜，每栏默认 30 首（`MUSICDL_SECTION_SIZE`）。波点的榜单详情页只回每榜 5 首预览，所以「波点多榜精选」是按热歌/飙升/华语/新歌等榜的顺序合并去重凑够 30 首，不是单一榜单。Web 端把这 4 栏放进一个区域、用横向 tab 切换，只渲染当前那一栏，不把几栏长列表上下堆叠。adapter 启动时后台预热这 4 栏，结果缓存 30 分钟；某栏上游超时导致栏数不足时只缓存 90 秒就重试。某个平台整体不可用时会自动跳过它的栏目，不影响其它平台。选了单一数据源时，网易/QQ 各给 4 张自己的榜单（热歌、飙升、新歌、原创/流行指数），波点给一张合并榜。
+
+**播放**：网易真歌单曲目直接抓 `song/media/outer/url` 直链。该接口会 302 到 `http://m701.music.126.net/...`，实测这个明文地址直接 403，**同一路径换成 https 就正常返回 audio/mpeg**，所以 adapter 统一把 CDN 地址升级成 https。波点曲目同样能直接播：播放时向 `mobi.kuwo.cn/mobi.s` 换一个带签名的直链，默认要 320k mp3、拿不到再退 128k，返回的 `http://car-*.kuwo.cn/...` 也是 http 403 / https 206，所以 `_force_https` 对 `*.kuwo.cn` 一并生效。QQ 匿名接口返回的 `purl` 全为空（拿不到音频），因此 QQ 只做「发现」：播放 QQ 曲目时用「歌名 + 歌手」去网易搜同曲（标题必须完全命中），拿不到再回退咪咕同名曲。歌词按需从网易 `/api/song/lyric` 或波点 m 站 `songinfoandlrc` 取。
+
+`MUSICDL_VIRTUAL_PLAYLISTS` 保留为兜底：网易接口整体不可用时，才回退到按内置关键词（华语热歌、摇滚现场、粤语经典等 20 多个）实时搜索生成「虚拟歌单」，封面由 adapter 现场画一张渐变图，保证音乐页不会整屏空白。伴奏、DJ 改版这类关键词噪音会在展示前过滤掉。
+
+**分类**：分类树跟着数据源走。网易给中文分类名（语种/风格/场景/情感），QQ 给官方分类树（热门/语种/流派/主题/心情/场景，子类 id 是 `categoryId`，来自 `fcg_get_diss_tag_conf.fcg`），波点只有一个「宝藏歌单」库。点某个子分类返回该类下的真歌单（带封面、曲目数、播放量）。分类歌单支持分页：adapter 的 `/netease/playlist/category` 接受 `offset`（网易用 `/api/playlist/list` 原生 offset，QQ 用 `sin/ein`），Web 端每页 24 张、底部「加载更多」。搜索按上面的多源配额合并：网易、波点，再补齐其余 musicdl 音源；在 Web 端把搜索数据源切成单一平台时，只查那一家，不做配额合并。
+
+`musicdl-adapter/` 不是 NAS 主服务的一部分，不随 Docker 镜像发布，也不打进 APK。它依赖 `musicdl` 的 `PolyForm Noncommercial License 1.0.0`：**仅限个人/非商业自用，不得商业使用或随产品再分发**。上游版权与可用性由使用者自行判断。
+
 ---
 
 ## 9. 项目结构
@@ -334,6 +434,7 @@ nas-screening/
 │   ├── ui-kit/  ui-media/      视觉底座与共用页面
 │   ├── app-phone/  app-tv/     手机端与电视端
 ├── docs/                       架构 / 规范 / 审核记录
+├── musicdl-adapter/            可选：musicdl 在线音源适配器（独立运行，不随镜像发布）
 ├── tools/                      发布与导入辅助脚本
 └── tests/                      Python 单测
 ```

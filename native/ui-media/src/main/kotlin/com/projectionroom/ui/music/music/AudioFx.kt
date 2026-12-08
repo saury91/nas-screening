@@ -233,7 +233,13 @@ object AudioFx {
         }
     }
 
-    private fun release() {
+    /**
+     * 释放挂在当前音频会话上的 EQ / 响度增强。
+     *
+     * 播放器整个销毁时（[MusicBox.shutdown]）也要跟着放掉：会话没了之后
+     * 这两个效果器仍然占着音频链路，下次 attach 前不释放就会叠两层。
+     */
+    internal fun release() {
         runCatching { eq?.release() }
         runCatching { le?.release() }
         eq = null

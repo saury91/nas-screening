@@ -210,6 +210,78 @@ class TestMusicBox(unittest.TestCase):
         finally:
             pref_write("music.api", "")
 
+    def test_source_and_offset_passthrough(self):
+        """切换数据源/翻页必须透传到 adapter：src、offset 不能在后端被吞掉。"""
+        from server.db import pref_write
+        from server.services import musicbox as mb
+        seen = []
+
+        def fake(path, timeout=None):
+            seen.append(path)
+            if "playlist/category" in path:
+                return [{"id": 11, "name": "歌单A", "coverImgUrl": "http://x/a.jpg",
+                         "trackCount": 3, "playCount": 7}]
+            if "playlist/recommend" in path:
+                return [{"id": 12, "name": "推荐B", "coverImgUrl": "http://x/b.jpg"}]
+            if "home/sections" in path:
+                return [{"id": "s1", "name": "热歌榜", "cover": "http://x/c.jpg",
+                         "tracks": [{"id": 13, "name": "夜曲", "artist": "周杰伦"}]}]
+            if "search/song" in path:
+                return [{"id": 14, "name": "晴天", "artist": "周杰伦"}]
+            return []
+
+        old = mb._json
+        mb._json = fake
+        mb._REC.clear()
+        mb._CATS.clear()
+        mb._CAT_PL.clear()
+        pref_write("music.api", "https://example.invalid")
+        try:
+            self.assertEqual(mb.normalize_src(" QQ "), "qq")
+            self.assertEqual(mb.normalize_src("kugou"), "all")
+            self.assertEqual(mb.normalize_src(None), "all")
+
+            self.assertEqual(len(mb.category_playlists("华语", limit=24, offset=24, src="qq")), 1)
+            self.assertIn("offset=24", seen[-1])
+            self.assertIn("limit=24", seen[-1])
+            self.assertIn("src=qq", seen[-1])
+
+            mb.category_playlists("华语", limit=24, offset=0, src="all", fresh=True)
+            self.assertIn("offset=0", seen[-1])
+            self.assertNotIn("src=", seen[-1])
+
+            self.assertEqual(len(mb.recommend(6, "qq")), 1)
+            self.assertIn("limit=6", seen[-1])
+            self.assertIn("src=qq", seen[-1])
+
+            secs = mb.home_sections(4, 30, "bodian")
+            self.assertEqual(secs[0]["tracks"][0]["title"], "夜曲")
+            self.assertIn("size=30", seen[-1])
+            self.assertIn("src=bodian", seen[-1])
+
+            songs = mb.search("晴天", 30, "netease")
+            self.assertEqual(songs[0]["title"], "晴天")
+            self.assertIn("keywords=%E6%99%B4%E5%A4%A9", seen[-1])
+            self.assertIn("src=netease", seen[-1])
+        finally:
+            mb._json = old
+            mb._REC.clear()
+            mb._CATS.clear()
+            mb._CAT_PL.clear()
+            pref_write("music.api", "")
+
+    def test_categories_skip_search_only_sources(self):
+        """咪咕这类只有搜索、没有分类树；不能回退到内置分类，否则点进去全空。"""
+        from server.db import pref_write
+        from server.services import musicbox as mb
+        pref_write("music.api", "https://example.invalid")
+        try:
+            self.assertEqual(mb.normalize_src("migu"), "migu")
+            self.assertEqual(mb.categories("migu"), [])
+            self.assertEqual(mb.category_playlists("华语", src="migu"), [])
+        finally:
+            pref_write("music.api", "")
+
     def test_full_threshold(self):
         # 试听片段约 480KB，整曲至少 1.2MB：阈值两侧各判一次
         from server.services import musicbox as mb

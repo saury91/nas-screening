@@ -54,18 +54,28 @@ class MusicApi(
      */
     private suspend fun <T> parse(block: () -> T): T = withContext(Dispatchers.Default) { block() }
 
+    /** 数据源参数：all 或省略都是原来的多源行为，只有明确的单源才加 `&src=` */
+    private fun srcQuery(src: String): String =
+        src.trim().takeIf { it.isNotBlank() && it != SRC_ALL }?.let { "&src=$it" } ?: ""
+
+    private fun srcQueryFirst(src: String): String =
+        src.trim().takeIf { it.isNotBlank() && it != SRC_ALL }?.let { "?src=$it" } ?: ""
+
     // ── 推荐歌单 ──────────────────────────────────────────────
-    suspend fun recommend(limit: Int = 14): List<NasApi.Playlist> {
+    suspend fun recommend(limit: Int = 14, src: String = SRC_ALL): List<NasApi.Playlist> {
         if (!ready) return emptyList()
-        val txt = http.get("$base/netease/playlist/recommend?limit=${limit.coerceIn(1, 30)}", referer)
+        val txt = http.get(
+            "$base/netease/playlist/recommend?limit=${limit.coerceIn(1, 30)}${srcQuery(src)}",
+            referer,
+        )
         return parse { runCatching { json.decodeFromString<List<PlRaw>>(txt) }.getOrDefault(emptyList()) }
             .mapNotNull { it.toPlaylist() }
     }
 
     // ── 分类树 ────────────────────────────────────────────────
-    suspend fun categories(): List<NasApi.MusicCatGroup> {
+    suspend fun categories(src: String = SRC_ALL): List<NasApi.MusicCatGroup> {
         if (!ready) return emptyList()
-        val txt = http.get("$base/getPlaylistCategory", referer)
+        val txt = http.get("$base/getPlaylistCategory${srcQueryFirst(src)}", referer)
         val roots = parse { runCatching { json.decodeFromString<List<CatRoot>>(txt) }.getOrDefault(emptyList()) }
         // 上游会返回多个音源，只取第一个（netease）
         val groups = roots.firstOrNull()?.category.orEmpty()
@@ -78,10 +88,16 @@ class MusicApi(
     }
 
     // ── 分类下的歌单 ──────────────────────────────────────────
-    suspend fun categoryPlaylists(cat: String, limit: Int = 24): List<NasApi.Playlist> {
+    suspend fun categoryPlaylists(
+        cat: String,
+        limit: Int = 24,
+        offset: Int = 0,
+        src: String = SRC_ALL,
+    ): List<NasApi.Playlist> {
         if (cat.isBlank() || !ready) return emptyList()
         val txt = http.get(
-            "$base/netease/playlist/category?type=${cat.encodeQuery()}&limit=${limit.coerceIn(1, 60)}",
+            "$base/netease/playlist/category?type=${cat.encodeQuery()}" +
+                "&limit=${limit.coerceIn(1, 60)}&offset=${offset.coerceAtLeast(0)}${srcQuery(src)}",
             referer,
         )
         return parse { runCatching { json.decodeFromString<List<PlRaw>>(txt) }.getOrDefault(emptyList()) }
@@ -96,10 +112,13 @@ class MusicApi(
      * 直接回 `{}` —— 看着跟「没搜到」一模一样，很容易当成接口没数据。
      * 返回是 meting 的 song 结构，id 就是上游 songId，播放和歌单里的曲目同一条路。
      */
-    suspend fun search(keyword: String, limit: Int = 40): List<NasApi.Track> {
+    suspend fun search(keyword: String, limit: Int = 40, src: String = SRC_ALL): List<NasApi.Track> {
         val kw = keyword.trim()
         if (kw.isBlank() || !ready) return emptyList()
-        val txt = http.get("$base/netease/search/song?keywords=${kw.encodeQuery()}", referer)
+        val txt = http.get(
+            "$base/netease/search/song?keywords=${kw.encodeQuery()}${srcQuery(src)}",
+            referer,
+        )
         return parse { runCatching { json.decodeFromString<List<TrackRaw>>(txt) }.getOrDefault(emptyList()) }
             .asSequence()
             .mapNotNull { t ->
@@ -246,6 +265,9 @@ class MusicApi(
 
         /** 聚合接口对 Referer 校验很死，缺了直接 403；同样由配置包下发 */
         const val REFERER = ""
+
+        /** 「全部」：不加 `src=`，保持原来的多源交替/合并行为 */
+        const val SRC_ALL = "all"
 
         /** 整曲最短 1.2MB；试听片段固定 30 秒、约 480KB */
         const val FULL_MIN = 1200L * 1024L

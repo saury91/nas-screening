@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 熄屏/后台播放：ExoPlayer 的 setWakeMode 要拿 WiFi 锁 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- 均衡器（音效预设） -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- 音乐前台服务（电视上虽然没有通知栏，但 MusicService 仍是播放的持有者） -->

@@ -50,6 +50,9 @@ object MusicBox {
         "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) " +
             "Chrome/120.0 Mobile Safari/537.36"
 
+    /** 连续失败上限：挡住 CDN 403 时的无限跳歌 */
+    private const val MAX_FAIL_STREAK = 5
+
     var queue: List<MusicTrack> by mutableStateOf(emptyList())
         private set
     var index: Int by mutableStateOf(0)
@@ -138,7 +141,12 @@ object MusicBox {
 
     private fun player(ctx: Context): ExoPlayer {
         exo?.let { return it }
-        val p = ExoPlayer.Builder(ctx.applicationContext).build()
+        // 监听器跟着单例活到进程结束，闭包一旦抓住 Activity 就再也放不掉，
+        // 所以这里只留 application
+        val app = ctx.applicationContext
+        val p = ExoPlayer.Builder(app).build()
+        // 熄屏/锁屏后 WiFi 会被省电策略掐掉：声明要网络，播放才不会在后台断流
+        p.setWakeMode(C.WAKE_MODE_NETWORK)
         // 让系统按音乐处理：来电/别的 App 播放时自动压低或暂停
         p.setAudioAttributes(
             AudioAttributes.Builder()
@@ -157,9 +165,12 @@ object MusicBox {
                     Player.STATE_READY -> {
                         loading = false
                         duration = p.duration.coerceAtLeast(0L)
+                        // 真正放出来才算「这首有音源」：清零放在 setMediaSource 之前的话，
+                        // CDN 403 会把计数一次次抹掉，变成无限跳歌
+                        failStreak = 0
                         // 会话 id 要等播放器真正建好才有，这里绑定并套用当前预设。
                         // 每次都调：看完视频后 eq 已经绑到视频的会话上了，回音乐得抢回来
-                        AudioFx.init(ctx)
+                        AudioFx.init(app)
                         AudioFx.attach(p.audioSessionId)
                     }
                     Player.STATE_BUFFERING -> loading = true
@@ -219,6 +230,9 @@ object MusicBox {
         queue = tracks
         index = start.coerceIn(0, tracks.size - 1)
         repeat = if (shuffle) RepeatMode.Shuffle else RepeatMode.All
+        // 从歌单重新开播必须把上一轮的单曲循环改回来：只改状态不落到 ExoPlayer 上，
+        // 它内部会一直是 REPEAT_MODE_ONE，STATE_ENDED 永不触发
+        applyRepeat()
         loadCurrent(ctx, resolver)
     }
 
@@ -231,6 +245,11 @@ object MusicBox {
 
     private fun loadCurrent(ctx: Context, resolver: suspend (String) -> String) {
         val t = current ?: return
+        // 新歌的进度必须从零开始：留着上一首的 duration，加载期屏上就是一个
+        // 看着能拖、实际拖不动的旧进度条
+        position = 0
+        duration = 0
+        lyricAt = -1
         // 先领号再 cancel：被取消的那个 job 回来时一看号变了，就知道该闭嘴
         val seq = ++loadSeq
         loadLyric(t)
@@ -266,7 +285,6 @@ object MusicBox {
                 skipOrStop("「${t.title}」只有试听片段，已跳过")
                 return@launch
             }
-            failStreak = 0
             val factory = DefaultHttpDataSource.Factory()
                 .setAllowCrossProtocolRedirects(true)
                 .setDefaultRequestProperties(mapOf("User-Agent" to UA))
@@ -275,6 +293,8 @@ object MusicBox {
                     MediaItem.Builder().setUri(url).build()
                 )
             )
+            // prepare 之前再核一次：上一首可能是单曲循环，模式不对这首放完就停住不动
+            applyRepeat()
             p.prepare()
             p.playWhenReady = true
         }
@@ -318,14 +338,18 @@ object MusicBox {
         }
     }
 
-    /** 一首放不了就跳下一首；整张歌单都失败就停，别无限空转 */
+    /** 一首放不了就跳下一首；连续失败到上限就停，别无限空转 */
     private fun skipOrStop(msg: String) {
         failStreak += 1
-        if (failStreak >= queue.size.coerceAtLeast(1)) {
-            // 收尾文案要同时容得下「没音源」和「只有试听片段」两种原因
-            error = "整个歌单都放不了：没有可用音源，或只有试听片段"
+        // 阈值不能用 queue.size：队列上千首时等于永远不触发。封顶 5 次，
+        // 队首那几首恰好都没版权也能及时收手
+        val limit = minOf(queue.size.coerceAtLeast(1), MAX_FAIL_STREAK)
+        if (failStreak >= limit) {
+            // 队列可能很长，说「整个歌单」会误导；把触发次数和下一步说清楚
+            error = "连续 $limit 首都没放出来：没有可用音源，或网络不通；点播放可重试"
             loading = false
             exo?.pause()
+            // 队列留着：用户按播放键还能再试一次（toggle 会重走一遍取地址）
             return
         }
         error = msg
@@ -337,6 +361,15 @@ object MusicBox {
         if (p.isPlaying) {
             p.pause()
         } else {
+            // 整单都失败之后播放器里是空的（mediaItemCount == 0），此时 play() 是个哑键：
+            // 队列还在，就清掉错误重新取一次地址
+            if (p.mediaItemCount == 0 && queue.isNotEmpty()) {
+                val ctx = appContext ?: return
+                val resolver = resolve ?: return
+                error = null
+                loadCurrent(ctx, resolver)
+                return
+            }
             // 刚看完视频时均衡器还挂在视频的音频会话上，这里抢回来
             appContext?.let { AudioFx.init(it) }
             AudioFx.attach(p.audioSessionId)
@@ -374,8 +407,12 @@ object MusicBox {
     }
 
     fun seek(ms: Long) {
+        val p = exo ?: return
+        // 空 timeline 上 seekTo 会抛 IllegalSeekPositionException：加载失败、刚 stop 完
+        // 都会短暂是这种状态，而进度条这时仍然在屏上
+        if (p.mediaItemCount == 0) return
         val to = ms.coerceAtLeast(0L)
-        exo?.seekTo(to)
+        p.seekTo(to)
         position = to
         // 拖动后立刻重算当前句；等 ticker 的话暂停状态下会停在上一次的位置
         val at = Lrc.indexAt(lyric, to)
@@ -406,13 +443,26 @@ object MusicBox {
         }
     }
 
+    /**
+     * 把 [repeat] 落到 ExoPlayer 上。
+     *
+     * 只有单曲循环交给播放器自己；「全部/随机」在队列里是一首一个 mediaItem，
+     * 接下一首由 [next] 负责，所以 ExoPlayer 侧必须是 OFF —— 否则单曲循环
+     * 留下的 REPEAT_MODE_ONE 会让它一直重放当前这首，STATE_ENDED 永不触发。
+     * 凡是改 [repeat] 的地方都要跟着调一次。
+     */
+    private fun applyRepeat() {
+        exo?.repeatMode =
+            if (repeat == RepeatMode.One) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+    }
+
     fun cycleRepeat() {
         repeat = when (repeat) {
             RepeatMode.All -> RepeatMode.One
             RepeatMode.One -> RepeatMode.Shuffle
             RepeatMode.Shuffle -> RepeatMode.All
         }
-        exo?.repeatMode = if (repeat == RepeatMode.One) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+        applyRepeat()
     }
 
     /**
@@ -497,6 +547,10 @@ object MusicBox {
         loadSeq++
         loadJob?.cancel()
         lyricJob?.cancel()
+        // 先摘掉睡眠定时的淡出回调：它抓住的是下面要 release 的 player，
+        // 不摘的话下一次 start() 会往一个已释放的播放器上写音量
+        SleepTimer.setFadeSink(this, null)
+        AudioFx.release()
         exo?.let {
             // stop 之后再 release：release 是异步的，正在缓冲的流要先掐断，
             // 否则会有一声残响

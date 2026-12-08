@@ -2,7 +2,7 @@
 // 覆盖：进度拖动、播放模式、队列、收藏、歌词、旋转封面、10 段均衡器
 import { $, esc, icon, toast, fmtClock } from '../core/dom.js';
 import { api } from '../core/api.js';
-import { setFocus, clearFocus } from '../core/focus.js';
+import { setFocus, clearFocus, currentFocus } from '../core/focus.js';
 import { withBase } from '../core/base.js';
 
 const audio = () => $('#audio');
@@ -42,6 +42,8 @@ let eqGains = [];              // 自定义增益（dB），来自预设或手�
 let loudness = localStorage.getItem('mp.loud') === '1';
 let ctx = null, preamp = null, comp = null, filters = [];
 let lastPick = -1;             // 随机模式避免连续重复
+let loadSeq = 0;               // 每次 load 取一个序号，旧请求回来不许再写播放器状态
+let errRetryFor = '';          // 已经为哪首重取过地址，避免 error 事件反复重试
 
 const MODES = [
   ['order', 'repeat', '顺序播放'],
@@ -214,9 +216,34 @@ async function tryPlay(a) {
       armUnlock();
       return false;
     }
+    // 其他失败（地址失效、解码失败…）不是自动播放策略，抛给上层按真实原因提示
     blocked = false;
-    return false;
+    throw e;
   }
+}
+
+// <audio> 的错误事件没有可读 message，按 MediaError.code 说人话
+function mediaErrText(a) {
+  const e = a && a.error;
+  if (!e) return '地址已失效';
+  const map = {
+    1: '播放被中止',
+    2: '网络中断，地址可能已失效',
+    3: '音频解码失败',
+    4: '地址已失效或格式不支持',
+  };
+  return map[e.code] || e.message || '地址已失效';
+}
+
+// play() 被 reject 时的原因文本
+function playErrText(e) {
+  return (e && (e.message || e.name)) || '未知错误';
+}
+
+// 地址/生命周期类失败交给 <audio> 的 error 事件统一重取并提示，别在这里重复弹 toast
+function srcErrQuiet(e, a) {
+  const name = (e && e.name) || '';
+  return !!(a && a.error) || name === 'NotSupportedError' || name === 'AbortError';
 }
 
 let unlockArmed = false;
@@ -244,6 +271,9 @@ function armUnlock() {
 function load(autoplay) {
   const t = track();
   if (!t) return;
+  // 一次 load 一个令牌：切歌后旧请求的 await 回来，不能写 a.src / 改 loading / 刷歌词
+  const seq = ++loadSeq;
+  const current = () => seq === loadSeq;
   loading = true;
   blocked = false;
   lyr = { id: '', lines: [], at: -1 };
@@ -255,6 +285,7 @@ function load(autoplay) {
     : (t.url || '');
 
   const use = async () => {
+    const a = audio();
     try {
       let url = src;
       if (!url) {
@@ -262,9 +293,10 @@ function load(autoplay) {
         const d = (t.provider === 'online' || t.provider === 'netease')
           ? await api.musicOnlineUrl(t.id, t.provider)
           : await api.musicStream(t.id);
+        if (!current()) return;
         url = d.url;
       }
-      const a = audio();
+      if (!current()) return;
       // 在 App 壳里把媒体地址指回 NAS：
       // 大文件（10MB 音频）经本地服务转发会被整块缓冲，浏览器等不及直接 error 4；
       // 音频元素跨域加载不需要 CORS，直接连 NAS 最稳。
@@ -275,17 +307,21 @@ function load(autoplay) {
       // 音频图只在用户点开音效面板时才建（那是明确的点击手势）。
       if (autoplay) {
         const ok = await tryPlay(a);
+        if (!current()) return;
         if (!ok) {
           playing = false;
           toast('浏览器拦了自动播放，点一下播放键', 'err');
           render();
         }
       }
+      if (!current()) return;
       playing = !a.paused;
     } catch (e) {
-      toast('这首放不了：' + e.message, 'err');
+      if (!current()) return;
       playing = false;
+      if (!srcErrQuiet(e, a)) toast('这首放不了：' + playErrText(e), 'err');
     } finally {
+      if (seq !== loadSeq) return;      // 新的一次 load 已经接管，旧请求不许收尾
       loading = false;
       render();
       renderNowPlaying();
@@ -296,13 +332,30 @@ function load(autoplay) {
   use();
 }
 
+// 地址失效（播放中 error / a.src 指向已过期直链）：清掉旧地址，重走 load 的取址逻辑
+function reloadSrc(autoplay) {
+  const t = track();
+  const a = audio();
+  if (!t || !a) return;
+  a.removeAttribute('src');
+  a.load();
+  if (t.provider !== 'local') t.url = '';   // 在线直链带时效，留着就还是旧地址
+  load(autoplay);
+}
+
 function toggle() {
   const a = audio();
   if (!track()) return;
-  if (!a.src) { load(true); return; }
+  // a.src 已经坏了：不能只对旧地址再 play，先重新取一次地址
+  if (!a.src || a.error) { reloadSrc(true); return; }
   if (a.paused) {
     tryPlay(a).then(ok => {
       playing = ok && !a.paused;
+      render();
+      renderNowPlaying();
+    }).catch(e => {
+      playing = false;
+      if (!srcErrQuiet(e, a)) toast('这首放不了：' + playErrText(e), 'err');
       render();
       renderNowPlaying();
     });
@@ -313,10 +366,14 @@ function toggle() {
 
 function pickNext(d) {
   if (!queue.length) return -1;
-  if (mode === 'shuffle' && queue.length > 1) {
-    let n = idx;
-    for (let i = 0; i < 8 && n === idx; i++) n = Math.floor(Math.random() * queue.length);
-    return n;
+  // 随机只影响「下一首」；「上一首」按索引回退，否则随机模式下根本回不去
+  if (mode === 'shuffle' && d > 0 && queue.length > 1) {
+    // 避开当前曲目和上一次随机到的结果，减少连续重复
+    for (let i = 0; i < 8; i++) {
+      const n = Math.floor(Math.random() * queue.length);
+      if (n !== idx && n !== lastPick) return n;
+    }
+    return (idx + 1) % queue.length;
   }
   return (idx + d + queue.length) % queue.length;
 }
@@ -324,7 +381,7 @@ function pickNext(d) {
 function step(d) {
   if (!queue.length) return;
   idx = pickNext(d);
-  lastPick = idx;
+  lastPick = idx;              // 记下这次落点，供随机模式去重
   load(true);
 }
 
@@ -347,11 +404,23 @@ function seek(ratio) {
 }
 
 // 进度条：点击 + 拖动（Pointer 事件，鼠标/触屏/触控笔通用）
+let seekStop = null;           // 当前拖动中的收尾函数，窗口失焦时兜底调用
 function bindSeek(el) {
   if (!el) return;
   const ratioOf = e => {
     const r = el.getBoundingClientRect();
     return Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+  };
+  const move = ev => { if (dragging) seek(ratioOf(ev)); };
+  const stop = ev => {
+    if (!dragging) return;
+    if (!ev || ev.type !== 'blur') seek(ratioOf(ev));
+    dragging = false;
+    seekStop = null;
+    el.classList.remove('grab');
+    document.removeEventListener('pointermove', move);
+    document.removeEventListener('pointerup', stop);
+    document.removeEventListener('pointercancel', stop);
   };
   el.addEventListener('pointerdown', e => {
     if (e.button) return;
@@ -359,22 +428,16 @@ function bindSeek(el) {
     try { el.setPointerCapture?.(e.pointerId); } catch (_) { /* 合成事件没有真实 pointerId */ }
     el.classList.add('grab');
     dragging = true;
+    seekStop = stop;
     seek(ratioOf(e));
-    const move = ev => { if (dragging) seek(ratioOf(ev)); };
-    const up = ev => {
-      if (!dragging) return;
-      seek(ratioOf(ev));
-      dragging = false;
-      el.classList.remove('grab');
-      el.removeEventListener('pointermove', move);
-      el.removeEventListener('pointerup', up);
-      el.removeEventListener('pointercancel', up);
-    };
-    el.addEventListener('pointermove', move);
-    el.addEventListener('pointerup', up);
-    el.addEventListener('pointercancel', up);
+    // 挂到 document：指针滑出进度条也能继续收 move/up，不会卡在拖动状态
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', stop);
+    document.addEventListener('pointercancel', stop);
   });
 }
+// 窗口失焦时收不到 pointerup，兜底复位，否则 dragging 一直是 true（只注册一次）
+window.addEventListener('blur', () => { if (seekStop) seekStop(); });
 
 // ── 歌词 ──────────────────────────────────────────────────
 async function loadLyrics(t) {
@@ -390,6 +453,7 @@ async function loadLyrics(t) {
     if (lyr.id !== key) return;      // 期间切歌了
     lyr.lines = d.lines || [];
   } catch (e) {
+    if (lyr.id !== key) return;      // 期间切歌了，别把新歌的歌词清空
     lyr.lines = [];
   }
   renderLyrics();
@@ -489,11 +553,35 @@ export function initMusicPlayer() {
   });
   a.addEventListener('pause', () => { playing = false; render(); renderNowPlaying(); });
   a.addEventListener('waiting', () => { loading = true; render(); });
-  a.addEventListener('playing', () => { loading = false; render(); });
+  // 真正出声了才算这次地址可用，之后地址再失效可以重新取一次。
+  // 注意别放在 play 事件里：死链也会先触发 play，会把重试计数清掉造成死循环
+  a.addEventListener('playing', () => { loading = false; errRetryFor = ''; render(); });
+  // 加载/播放中地址失效：按当前曲目重取一次地址，失败再提示真实原因
+  a.addEventListener('error', () => {
+    if (!a.getAttribute('src')) return;     // 自己清空 src 触发的 error，不是播放失败
+    const t = track();
+    if (!t) return;
+    loading = false;
+    playing = false;
+    render();
+    renderNowPlaying();
+    const key = String(t.id);
+    if (errRetryFor === key) {
+      toast('这首放不了：' + mediaErrText(a), 'err');
+      return;
+    }
+    errRetryFor = key;
+    reloadSrc(true);
+  });
 
   document.addEventListener('keydown', e => {
     if (!npOpen) return;
-    if (e.code === 'Space') { e.preventDefault(); toggle(); }
+    // 焦点系统在 capture 阶段会把 Space 转成按钮 click，这里再 toggle 一次就互相抵消。
+    // 焦点在 [data-focus] 按钮上（含遥控器 current 焦点）时不处理空格，交给按钮自己。
+    const ae = document.activeElement;
+    const onBtn = !!((ae && ae.closest && ae.closest('[data-focus]'))
+      || (currentFocus() && currentFocus().isConnected));
+    if (e.code === 'Space' && !onBtn) { e.preventDefault(); toggle(); }
     if (e.key === 'Escape') { e.preventDefault(); closeNowPlaying(); }
     // 方向键被焦点导航占着（遥控器要用来选按钮），快进用 Shift+左右，不抢键
     if (e.shiftKey && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
@@ -721,6 +809,9 @@ function render() {
   }
   bar.hidden = false;
   document.body.classList.add('has-mini');
+  // 进度条节点要跨 render() 存活：拖动时 waiting/playing 都会触发重绘，
+  // innerHTML 把元素换掉会丢 pointer capture，dragging 就永远回不来
+  const keepBar = bar.querySelector('#mp-progress');
   bar.innerHTML = `
     <div class="mp-art" data-act="open" title="打开播放页">
       ${artHTML(t)}<span class="mp-expand">${icon('expand')}</span>
@@ -766,7 +857,13 @@ function render() {
     if (act === 'eq') return openNowPlaying('eq');
     if (act === 'close') return stopAll();
   };
-  bindSeek($('#mp-progress'));
+  if (keepBar) {
+    // 把旧节点放回新骨架里，拖动中的监听与 pointer capture 都还在
+    const ph = bar.querySelector('#mp-progress');
+    if (ph) ph.replaceWith(keepBar);
+  } else {
+    bindSeek($('#mp-progress'));
+  }
   paintProgress();
 }
 
@@ -1060,7 +1157,9 @@ function closeNowPlaying() {
   npOpen = false;
   fxStop();
   document.body.classList.remove('locked');
+  // 队列/音效面板状态一起复位：只清 queueOpen 的话，重开后点「音效」
+  // 会被 showPanel 当成「再点一次」直接关掉
+  closePanel();
   $('#np')?.remove();
-  queueOpen = false;
   clearFocus();
 }

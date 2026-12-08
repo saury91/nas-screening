@@ -20,6 +20,22 @@ from . import proxy
 
 _SERVER = MUSICBOX_SERVER
 _TIMEOUT = 15
+# 「切换数据源」：all=多个平台交替/合并；netease/qq/bodian 有歌单和榜单；
+# 后四家（咪咕/B站/街声/千千）只有曲目搜索，只出现在搜索区的 chip 里。
+SRC_CHOICES = ("all", "netease", "qq", "bodian",
+               "migu", "bilibili", "streetvoice", "qianqian")
+# 能提供分类树/歌单发现的来源；其余来源问分类只会拿到空，不能回退到内置分类树。
+CAT_SRC = ("all", "netease", "qq", "bodian")
+
+
+def normalize_src(value):
+    text = str(value or "").strip().lower()
+    return text if text in SRC_CHOICES else "all"
+
+
+def _src_qs(src):
+    src = normalize_src(src)
+    return "" if src == "all" else "&src=" + src
 # 「能不能整曲播放」的校验池：常驻，避免每次刷新首页新建 16 个线程
 _CHECK_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="musicbox-check")
 
@@ -86,34 +102,36 @@ def _pl(p):
     }
 
 
-_REC = {"at": 0, "data": None}
+_REC = {}
 
 
-def recommend(limit=10):
+def recommend(limit=10, src="all"):
     """推荐歌单：[{id,name,cover,count,play}]（缓存 15 分钟，首屏直接读）"""
     import time as _t
 
+    src = normalize_src(src)
     if not configured():
         return []
     now = _t.time()
-    hit = _REC["data"]
-    if hit and now - _REC["at"] < 900 and len(hit) >= min(limit, 10):
+    hit = (_REC.get(src) or {}).get("data")
+    if hit and now - _REC[src]["at"] < 900 and len(hit) >= min(limit, 10):
         return hit[:limit]
-    d = _json("/%s/playlist/recommend?limit=%d" % (_SERVER, max(1, min(30, limit))))
+    d = _json("/%s/playlist/recommend?limit=%d%s"
+              % (_SERVER, max(1, min(30, limit)), _src_qs(src)))
     out = []
     for p in d if isinstance(d, list) else []:
         n = _pl(p)
         if n:
             out.append(n)
     if out:
-        _REC.update({"at": now, "data": out})
+        _REC[src] = {"at": now, "data": out}
     return out
 
 
 # ═══════════════════════ 分类歌单 ═══════════════════════
 # 分类树固定（主题/语种/风格/场景/情感），缓存一小时；上游挂了就用内置的一份，
 # 不然首页会因为一个分类接口整个空掉。
-_CATS = {"at": 0, "data": None}
+_CATS = {}
 _CATS_TTL = 3600
 _FALLBACK_CATS = [
     {"name": "语种", "subs": [{"name": n, "id": n} for n in ("华语", "欧美", "日语", "韩语", "粤语")]},
@@ -126,51 +144,57 @@ _FALLBACK_CATS = [
 ]
 
 
-def categories():
-    """分类树：[{name, subs:[{name,id}]}]"""
+def categories(src="all"):
+    """分类树：[{name, subs:[{name,id}]}]。不同数据源的分类树不一样（网易是中文名，
+    QQ 是官方 categoryId），所以切换数据源时必须按 src 各缓存一份。"""
     import time as _t
 
+    src = normalize_src(src)
     # 没配接口时不给分类树：首页音乐区应当明确显示「未配置」，而不是
     # 摆一堆点了没反应的分类。_FALLBACK_CATS 只在上游临时挂掉时兜底用。
-    if not configured():
+    if not configured() or src not in CAT_SRC:
         return []
     now = _t.time()
-    if _CATS["data"] and now - _CATS["at"] < _CATS_TTL:
-        return _CATS["data"]
+    hit = (_CATS.get(src) or {}).get("data")
+    if hit and now - _CATS[src]["at"] < _CATS_TTL:
+        return hit
     try:
-        d = _json("/getPlaylistCategory")
+        d = _json("/getPlaylistCategory" + ("?src=" + src if src != "all" else ""))
         groups = []
-        for src in (d if isinstance(d, list) else [])[:1]:
-            for c in (src.get("category") or []):
+        for part in (d if isinstance(d, list) else [])[:1]:
+            for c in (part.get("category") or []):
                 subs = [{"name": s.get("name") or "", "id": s.get("id") or s.get("name") or ""}
                         for s in (c.get("sub") or []) if s.get("name")]
                 if subs:
                     groups.append({"name": c.get("name") or "", "subs": subs})
         if groups:
-            _CATS.update({"at": now, "data": groups})
+            _CATS[src] = {"at": now, "data": groups}
             return groups
     except Exception:
         pass
-    return _CATS["data"] or _FALLBACK_CATS
+    return (_CATS.get(src) or {}).get("data") or _FALLBACK_CATS
 
 
 _CAT_PL = {}
 
 
-def category_playlists(cat, limit=24, fresh=False):
-    """按分类取歌单。缓存 30 分钟——这类榜单变化很慢，没必要每次点都打上游。"""
+def category_playlists(cat, limit=24, offset=0, fresh=False, src="all"):
+    """按分类取歌单（offset 用于「加载更多」）。缓存 30 分钟——这类榜单变化很慢。"""
     import time as _t
 
     cat = (cat or "").strip()
-    if not cat or not configured():
+    src = normalize_src(src)
+    offset = max(0, int(offset or 0))
+    if not cat or not configured() or src not in CAT_SRC:
         return []
-    key = (cat, limit)
+    key = (src, cat, limit, offset)
     hit = _CAT_PL.get(key)
     if hit and not fresh and _t.time() - hit[0] < 1800:
         return hit[1]
     try:
-        d = _json("/%s/playlist/category?type=%s&limit=%d"
-                  % (_SERVER, urllib.parse.quote(cat), max(1, min(60, limit))))
+        d = _json("/%s/playlist/category?type=%s&limit=%d&offset=%d%s"
+                  % (_SERVER, urllib.parse.quote(cat), max(1, min(60, limit)),
+                     offset, _src_qs(src)))
     except Exception:
         return hit[1] if hit else []
     out = []
@@ -179,7 +203,7 @@ def category_playlists(cat, limit=24, fresh=False):
         if n:
             out.append(n)
     if out:
-        if len(_CAT_PL) > 60:
+        if len(_CAT_PL) > 120:
             _CAT_PL.clear()
         _CAT_PL[key] = (_t.time(), out)
     return out
@@ -206,12 +230,40 @@ def playlist(pid, limit=None):
             "tags": d.get("tags") or [], "tracks": tracks}
 
 
-def search(kw, limit=8):
-    """按关键词搜歌（给「直连音源曲目反查歌词」用）。"""
+def home_sections(limit=4, size=30, src="all"):
+    """首页精选曲目栏：[{id,name,cover,tracks:[...]}]。
+
+    每栏是上游的一张真榜单/歌单（热歌榜、飙升榜…），有真封面和几十首曲目；
+    adapter 侧缓存 30 分钟，所以这里可以放心地把超时放宽到 30 秒等它首次构建完。
+    """
     if not configured():
         return []
-    d = _json("/%s/search/song/?keywords=%s&pn=1&limit=%d"
-              % (_SERVER, urllib.parse.quote(kw or ""), max(1, min(30, limit))))
+    d = _json("/netease/home/sections?limit=%d&size=%d%s"
+              % (max(1, min(8, limit)), max(1, min(60, size)),
+                 _src_qs(src)), timeout=30)
+    out = []
+    for sec in d if isinstance(d, list) else []:
+        tracks, seen = [], set()
+        for t in (sec.get("tracks") or []):
+            n = _track(t)
+            if n and n["title"] and n["id"] not in seen:
+                seen.add(n["id"])
+                tracks.append(n)
+        if tracks:
+            out.append({"id": str(sec.get("id") or ""),
+                        "name": (sec.get("name") or "").strip(),
+                        "cover": (sec.get("cover") or "").strip(),
+                        "tracks": tracks})
+    return out
+
+
+def search(kw, limit=8, src="all"):
+    """按关键词搜歌（给「直连音源曲目反查歌词」用；也用于切换数据源）。"""
+    if not configured():
+        return []
+    d = _json("/%s/search/song/?keywords=%s&pn=1&limit=%d%s"
+              % (_SERVER, urllib.parse.quote(kw or ""), max(1, min(30, limit)),
+                 _src_qs(src)))
     out, seen = [], set()
     for t in d if isinstance(d, list) else []:
         n = _track(t)

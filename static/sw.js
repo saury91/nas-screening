@@ -11,7 +11,7 @@
  *   - 其它 /api/*：接口缓存由 offline.js 统一管，两处缓存会互相打架；
  *   - 非 GET 请求：写操作永远直连。
  */
-const VERSION = 'v1';
+const VERSION = 'v8';
 const SHELL = 'pr-shell-' + VERSION;
 
 // 只预缓存「打开界面必须有的」文件。用逐个 add 而不是 addAll：

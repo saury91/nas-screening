@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,6 +31,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -39,6 +42,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -51,6 +55,7 @@ import com.projectionroom.ui.theme.ProomColor
 import com.projectionroom.ui.theme.ProomShape
 import com.projectionroom.ui.theme.ProomSpace
 import com.projectionroom.ui.theme.ProomType
+import com.projectionroom.ui.music.MusicSources
 
 /**
  * 音乐搜索（手机）。
@@ -64,25 +69,32 @@ import com.projectionroom.ui.theme.ProomType
  */
 @Composable
 fun MusicSearchPage(
-    /** 搜歌：返回空列表表示没搜到，抛异常走错误态 */
-    searchTracks: suspend (String) -> List<NasApi.Track>,
+    /** 搜歌：返回空列表表示没搜到，抛异常走错误态。[src] 是数据源 key */
+    searchTracks: suspend (kw: String, src: String) -> List<NasApi.Track>,
     /** 点结果：整份结果 + 起始下标交给播放器 */
     onPlay: (List<NasApi.Track>, Int) -> Unit,
     onClose: () -> Unit,
     topInset: Dp = 0.dp,
 ) {
     var q by remember { mutableStateOf("") }
+    // 搜歌的数据源。和歌单页不同，这里 8 家都能选：后四家只做曲目搜索
+    var src by remember { mutableStateOf(MusicSources.search.first().id) }
     var hits by remember { mutableStateOf<List<NasApi.Track>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var err by remember { mutableStateOf<String?>(null) }
     var searched by remember { mutableStateOf(false) }
+    // 请求代数：只有最新一发能写 hits / searched。打字时上一发会被 LaunchedEffect
+    // 取消，取消回来的空列表以前会被当成功，闪一下「没有找到」
+    var searchSeq by remember { mutableIntStateOf(0) }
 
     // 系统返回键先退出搜索，而不是把 App 退到桌面
     BackHandler { onClose() }
 
-    // 防抖 400ms：逐字打请求会把结果刷成幻灯片（影视搜索也是这个值）
-    LaunchedEffect(q) {
+    // 防抖 400ms：逐字打请求会把结果刷成幻灯片（影视搜索也是这个值）。
+    // 换源也要立刻重搜 —— 否则屏上还是上一个源的结果，还以为切源没生效
+    LaunchedEffect(q, src) {
         val kw = q.trim()
+        val seq = ++searchSeq
         if (kw.isEmpty()) {
             hits = emptyList()
             searched = false
@@ -93,11 +105,19 @@ fun MusicSearchPage(
         kotlinx.coroutines.delay(400)
         loading = true
         err = null
-        runCatching { searchTracks(kw) }
-            .onSuccess { hits = it }
-            .onFailure { err = it.message ?: "网络错误" }
-        loading = false
-        searched = true
+        try {
+            val res = searchTracks(kw, src)
+            if (seq == searchSeq) hits = res
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // 取消不是「没搜到」：原样抛出去，让 LaunchedEffect 安静地结束
+            throw e
+        } catch (e: Throwable) {
+            if (seq == searchSeq) err = e.message ?: "网络错误"
+        }
+        if (seq == searchSeq) {
+            loading = false
+            searched = true
+        }
     }
 
     val kb = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
@@ -138,6 +158,18 @@ fun MusicSearchPage(
 
         Spacer(Modifier.height(ProomSpace.sm))
 
+        // 数据源：八家都能搜，后四家（咪咕/B站/街声/千千）只在这里出现
+        SearchSrcBar(src) { id ->
+            if (id == src) return@SearchSrcBar
+            src = id
+            // 上一个源的结果不能留在屏上：换了源还显示旧结果，等于骗人
+            hits = emptyList()
+            searched = false
+            err = null
+        }
+
+        Spacer(Modifier.height(ProomSpace.sm))
+
         when {
             q.isBlank() -> CenterHint("搜歌曲、歌手", "输入关键词，点结果就从这一首往下放")
 
@@ -168,7 +200,7 @@ fun MusicSearchPage(
             ) {
                 item {
                     Text(
-                        "共 ${hits.size} 首",
+                        "共 ${hits.size} 首 · ${MusicSources.label(src)}",
                         style = ProomType.label,
                         color = ProomColor.muted,
                         modifier = Modifier.padding(bottom = 6.dp),
@@ -177,6 +209,52 @@ fun MusicSearchPage(
                 itemsIndexed(hits) { i, t ->
                     TrackRow(t) { onPlay(hits, i) }
                 }
+            }
+        }
+    }
+}
+
+/* ───────────────────────── 数据源 ───────────────────────── */
+
+/**
+ * 搜索区的数据源 chip。
+ *
+ * 八家的口径来自 [MusicSources]：前四家和歌单页共用，后四家只有曲目搜索。
+ * 这里不复用歌单页的 SubChips —— 那个是 48dp 的胶囊，一行放八个会显得很挤，
+ * 搜索页的 chip 略小一档，横向可滑。
+ */
+@Composable
+private fun SearchSrcBar(current: String, onSelect: (String) -> Unit) {
+    LazyRow(
+        Modifier.fillMaxWidth().height(40.dp),
+        contentPadding = PaddingValues(horizontal = 20.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        items(MusicSources.search, key = { it.id }) { s ->
+            val on = s.id == current
+            val shape = RoundedCornerShape(50)
+            Box(
+                Modifier
+                    .height(34.dp)
+                    .clip(shape)
+                    .background(if (on) ProomColor.accentSoft else ProomColor.surface)
+                    .then(
+                        if (on) Modifier.border(1.dp, ProomColor.accent.copy(alpha = 0.55f), shape)
+                        else Modifier
+                    )
+                    .clickable { onSelect(s.id) }
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    s.label,
+                    fontSize = 12.sp,
+                    fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (on) ProomColor.accent else ProomColor.dim,
+                    maxLines = 1,
+                    softWrap = false,
+                )
             }
         }
     }
