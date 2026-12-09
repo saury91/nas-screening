@@ -90,6 +90,8 @@ class MusicService : Service() {
     private var coverFor = ""
     /** 封面还没到时的兜底大图（深底 + 金色音符），保证卡片不会空着一块 */
     private var fallbackLarge: Bitmap? = null
+    /** 正在为哪首歌下载封面：同一首只许下一条，见 [coverFor] */
+    private var coverLoading = ""
 
     private val tick = object : Runnable {
         override fun run() {
@@ -357,16 +359,25 @@ class MusicService : Service() {
      * 系统媒体卡的大图只吃 Bitmap（不能给 URL），
      * 所以这里自己下、自己裁 —— 不用 Coil 是因为它的 API 在 app 模块
      * 拿 imageLoader 要绕一圈，为一张 54dp 的图不值当。
+     *
+     * **同一首要严格只拉一次**：本方法每秒被 [sync] 调一遍，拉到之后回调里
+     * 又会 `lastKey=""` 再同步一次 —— 一旦没有"已有/在途"判断，就是
+     * 「下完 → 触发同步 → 再下」的自激循环。实测每台设备每秒把一张
+     * 2000×2000 的封面下载两遍（量尺寸 + 解码各一条连接），NAS 上行被顶到
+     * 36MB/s，两端 UI 全卡在这上面。
      */
     private fun coverFor(track: com.projectionroom.ui.music.MusicTrack) {
         // 换歌先作废旧封面：留着上一首的图，通知栏会把新歌认成上一首
         if (coverFor != track.id) {
             coverFor = track.id
             cover = null
+            coverLoading = ""
         }
-        if (track.cover.isBlank()) return
+        // 已拿到、正下着、或这首根本没封面：都直接返回
+        if (cover != null || coverLoading == track.id || track.cover.isBlank()) return
         val id = track.id
         val url = track.cover
+        coverLoading = id
         Thread {
             val bmp = runCatching {
                 // 先只读尺寸再按 2 的幂采样：整图解码再复制一张同尺寸 ARGB_8888，
@@ -385,16 +396,18 @@ class MusicService : Service() {
                     val opts = BitmapFactory.Options().apply { inSampleSize = sample }
                     openCover(url).inputStream.use { BitmapFactory.decodeStream(it, null, opts) }
                 }
-            }.getOrNull() ?: return@Thread
-            val rounded = runCatching { round(bmp, 8f * resources.displayMetrics.density) }
-                .getOrDefault(bmp)
+            }.getOrNull()
+            val rounded = bmp?.let {
+                runCatching { round(it, 8f * resources.displayMetrics.density) }.getOrDefault(it)
+            }
             handler.post {
                 // 期间可能已经切歌：只认还在等的那一首
-                if (coverFor == id) {
-                    cover = rounded
-                    lastKey = ""
-                    sync()
-                }
+                if (coverFor != id) return@post
+                coverLoading = ""
+                if (rounded == null) return@post   // 失败就等下次换歌再试，别原地重试
+                cover = rounded
+                lastKey = ""
+                sync()
             }
         }.start()
     }
