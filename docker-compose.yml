@@ -24,6 +24,9 @@ services:
       MUSICBOX_API: ${MUSICBOX_API:-http://192.168.0.11:8078}
       # 适配器在 compose 内网里，代理需要放行私网；回环地址仍然硬拒绝
       PROXY_ALLOW_PRIVATE: "1"
+      # 外网访问地址（如 https://nas.example.com）。留空则按请求 Host 推。
+      # 反代没透传原始 Host 时必须填，否则下发的封面/播放地址还是内网 IP。
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
     volumes:
       - ./data:/data
       - /usr/share/zoneinfo/Asia/Shanghai:/etc/localtime:ro
