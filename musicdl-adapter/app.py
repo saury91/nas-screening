@@ -119,6 +119,10 @@ SEARCH_CACHE_TTL = 60
 SEARCH_CACHE_MAX = 200
 # 缓存按容量上限 LRU 淘汰：默认 2GB 音频 / 300MB 封面，最近 10 分钟动过的文件不碰。
 AUDIO_CACHE_MB = int(os.getenv("MUSICDL_AUDIO_CACHE_MB", "2048"))
+# 后台整曲预热的并发上限：每首都要下载 10MB 上下，并发太高会把
+# 适配器这个单进程 Python 的 CPU 占满，歌单/封面请求跟着变慢。
+# 0 表示不做后台预热（只按需回源）。
+WARM_MAX = max(0, int(os.getenv("MUSICDL_WARM_MAX", "2")))
 COVER_CACHE_MB = int(os.getenv("MUSICDL_COVER_CACHE_MB", "300"))
 CACHE_MIN_AGE = 600
 TRIM_INTERVAL = 60.0
@@ -2077,7 +2081,7 @@ def warm_audio(sid, song):
     with _WARMING_LOCK:
         if sid in _WARMING:
             return
-        if len(_WARMING) >= 32:      # 连着播几十首时别把预热队列堆成山
+        if len(_WARMING) >= WARM_MAX:   # 连着播几十首时别把预热队列堆成山
             return
         _WARMING.add(sid)
 

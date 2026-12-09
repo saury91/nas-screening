@@ -80,6 +80,11 @@ def _origin_of(headers):
 
 _MEDIA_KEYS = ("cover", "url")
 
+# 取不到音源的曲目 id：确认失败后记住一段时间，后续请求直接 404。
+# 播放器取址/探测/播放会连打三四次，没有这个缓存每首都要完整等一轮超时。
+_BAD_AUDIO = {}
+_BAD_AUDIO_TTL = 180
+
 
 def _audio_mime(b):
     """按文件头认音频格式：上游发错 Content-Type 时用它兜底。"""
@@ -341,21 +346,38 @@ class Handler(BaseHTTPRequestHandler):
     def _origin(self):
         return _origin_of(self.headers)
 
-    def _proxy_stream(self, u, range_header, extra=None):
+    def _proxy_stream(self, u, range_header, extra=None, timeout=30,
+                      soft_fail=False, on_fail=None):
         """分片透传：读一块发一块。
 
         以前是「整段读完 → 一次性发出」，首字节要等整个分片下载完；
         播放器在弱网/远距离片源上就会看起来一直在缓冲。
+        timeout 是上游等待上限：音乐源取不到音频时会卡十几秒再回网页，必须提前断开。
+        soft_fail=True 时失败回 404 而不是 502：播放器对 5xx 会反复重试，
+        对「这首没有音源」这种确定失败应该立刻放弃并跳下一首。
+        on_fail 在确定失败时回调，用来记住「这首取不到」，下次直接 404。
         """
         try:
-            r = proxy.open_stream(u, range_header, extra_headers=extra)
+            r = proxy.open_stream(u, range_header, timeout=timeout, extra_headers=extra)
         except Exception as e:
             # 播放器拿到 502 只会显示"播放失败"，真正原因得留在日志里
             log("代理上游失败：%s（%s）" % (str(e)[:120], u[:90]))
+            if soft_fail:
+                if on_fail:
+                    on_fail()
+                return self._send(404, json.dumps(
+                    {"error": "上游无可用音源"}, ensure_ascii=False).encode("utf-8"))
             return self._send(502, json.dumps({"error": str(e)[:160]},
                                               ensure_ascii=False).encode("utf-8"))
         try:
             status = r.status
+            # 头部阶段用短时限（快速跳过取不到的歌），正文继续读时放宽：
+            # 外网/弱网下单个分片读得慢是正常的，不能按头部时限掐断。
+            try:
+                if r.conn.sock is not None:
+                    r.conn.sock.settimeout(30)
+            except Exception:
+                pass
             ctype = r.headers.get("Content-Type") or "application/octet-stream"
             length = r.headers.get("Content-Length")
             crange = r.headers.get("Content-Range")
@@ -378,6 +400,14 @@ class Handler(BaseHTTPRequestHandler):
                 magic = _audio_mime(head)
                 if magic:
                     ctype = magic
+                elif head.lstrip()[:1] == b"<":
+                    # 上游取不到音频时会回一个 200 的 HTML 错误页。
+                    # 直接当 200 转给播放器，它会把网页当音频解析，表现为长时间卡住。
+                    log("上游返回网页而非音频：%s" % u[:100])
+                    if on_fail:
+                        on_fail()
+                    return self._send(404, json.dumps(
+                        {"error": "上游无可用音源"}, ensure_ascii=False).encode("utf-8"))
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Cache-Control", "no-store")
@@ -479,7 +509,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not u:
                     return self._send(400, b'{"error":"bad id"}')
                 return self._proxy_stream(u, self.headers.get("Range"),
-                                          extra={"Referer": musicbox.referer()})
+                                          extra={"Referer": musicbox.referer()},
+                                          timeout=6, soft_fail=True)
             if path.startswith("/api/music/upstream/"):
                 # 适配器的同源出口：App 端配置包里的 music.api 指向这里，
                 # 内网/外网都只连 NAS 一个端口，不依赖 8078 是否可达。
@@ -488,8 +519,30 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(404, b'{"error":"music not configured"}')
                 rest = path[len("/api/music/upstream"):]
                 u = base + rest + (("?" + p.query) if p.query else "")
+                sid = qs.get("id") or ""
+                # 只对「取音频」的请求做失败缓存：歌单/搜索的 id 也长这样，
+                # 但它们的失败原因不同，不能共用一个黑名单。
+                is_audio = rest.startswith("/stream") or (
+                    rest.startswith("/meting/") and qs.get("type") == "url")
+
+                def _mark_bad(_sid=sid):
+                    if not _sid:
+                        return
+                    if len(_BAD_AUDIO) > 3000:
+                        _BAD_AUDIO.clear()
+                    _BAD_AUDIO[_sid] = time.time() + _BAD_AUDIO_TTL
+
+                if is_audio and _BAD_AUDIO.get(sid, 0) > time.time():
+                    # 刚确认过取不到：立刻回 404，别再让播放器等一轮超时
+                    return self._send(404, json.dumps(
+                        {"error": "上游无可用音源"}, ensure_ascii=False).encode("utf-8"))
+                # 音频给 4 秒上限（正常曲子 0.5 秒内就出首字节），
+                # 超时就当这首没有音源，让播放器跳下一首。
                 return self._proxy_stream(u, self.headers.get("Range"),
-                                          extra={"Referer": musicbox.referer()})
+                                          extra={"Referer": musicbox.referer()},
+                                          timeout=4 if is_audio else 30,
+                                          soft_fail=is_audio,
+                                          on_fail=_mark_bad if is_audio else None)
             if path.startswith("/api/"):
                 r = self._api_get(path, qs)
                 # 少数分支（升级包）自己就把响应发出去了，返回 None；

@@ -55,6 +55,13 @@ def _take(key, timeout=30):
         while lst:
             ts, conn = lst.pop()
             if time.time() - ts < _POOL_IDLE:
+                # 复用的连接要按本次调用的时限重置超时：
+                # 池里的 socket 还带着创建时那个（可能是 30 秒的）超时，
+                # 不重置的话调用方给的短时限对复用连接完全无效。
+                try:
+                    conn.sock.settimeout(timeout)
+                except Exception:
+                    pass
                 return conn
             try:
                 conn.close()
@@ -119,9 +126,24 @@ def _guard_retry(url):
 
 
 def _open(url, range_header=None, timeout=30, extra_headers=None):
-    """打开上游请求：复用连接、跟随重定向，连接过期时重建一次。"""
+    """打开上游请求：复用连接、跟随重定向，连接过期时重建一次。
+
+    timeout 是**整个请求的总时限**，不是每次尝试的时限：之前重试一次就把
+    10 秒翻成 20 秒，取不到音源的曲子会让播放器干等。
+    """
+    import time as _t
+
+    deadline = _t.monotonic() + timeout if timeout else None
+
+    def _left():
+        if deadline is None:
+            return 30
+        return max(0.4, deadline - _t.monotonic())
+
     cur = url
     for _hop in range(6):
+        if deadline is not None and _t.monotonic() >= deadline:
+            raise RuntimeError("上游响应超时")
         _guard_retry(cur)
         p = urllib.parse.urlsplit(idna(cur))
         key = _conn_key(p.scheme, p.hostname, p.port)
@@ -139,7 +161,7 @@ def _open(url, range_header=None, timeout=30, extra_headers=None):
         for attempt in range(2):
             # 第二次一定新建连接：池里那条可能本身就是坏的，
             # 再拿一条空闲的还是会失败。
-            conn = _take(key, timeout) if attempt == 0 else _new_conn(key, timeout)
+            conn = _take(key, _left()) if attempt == 0 else _new_conn(key, _left())
             try:
                 conn.request("GET", target, headers=hdr)
                 resp = conn.getresponse()
@@ -152,7 +174,7 @@ def _open(url, range_header=None, timeout=30, extra_headers=None):
                     conn.close()
                 except Exception:
                     pass
-                if attempt:
+                if attempt or (deadline is not None and _t.monotonic() >= deadline):
                     raise
         if resp is None:
             raise RuntimeError("上游连接失败")
