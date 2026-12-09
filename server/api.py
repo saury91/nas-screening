@@ -363,10 +363,10 @@ class Handler(BaseHTTPRequestHandler):
             # 播放器拿到 502 只会显示"播放失败"，真正原因得留在日志里
             log("代理上游失败：%s（%s）" % (str(e)[:120], u[:90]))
             if soft_fail:
-                if on_fail:
-                    on_fail()
+                # 超时/连不上**不记黑名单**：上游慢一次不代表这首没音源，
+                # 记进去就会把能放的歌一起拉黑（实测过：4 秒上限把整张歌单打死）。
                 return self._send(404, json.dumps(
-                    {"error": "上游无可用音源"}, ensure_ascii=False).encode("utf-8"))
+                    {"error": "上游响应超时"}, ensure_ascii=False).encode("utf-8"))
             return self._send(502, json.dumps({"error": str(e)[:160]},
                                               ensure_ascii=False).encode("utf-8"))
         try:
@@ -536,11 +536,12 @@ class Handler(BaseHTTPRequestHandler):
                     # 刚确认过取不到：立刻回 404，别再让播放器等一轮超时
                     return self._send(404, json.dumps(
                         {"error": "上游无可用音源"}, ensure_ascii=False).encode("utf-8"))
-                # 音频给 4 秒上限（正常曲子 0.5 秒内就出首字节），
-                # 超时就当这首没有音源，让播放器跳下一首。
+                # 音频给 8 秒上限：直链正常 0.5 秒内出首字节，要整曲下载的曲子
+                # 适配器自己会在 1.5 秒后先回 404（后台继续下），不用这里硬杀。
+                # 上限必须小于客户端 10 秒的总预算，否则客户端先断，日志里全是取消。
                 return self._proxy_stream(u, self.headers.get("Range"),
                                           extra={"Referer": musicbox.referer()},
-                                          timeout=4 if is_audio else 30,
+                                          timeout=8 if is_audio else 30,
                                           soft_fail=is_audio,
                                           on_fail=_mark_bad if is_audio else None)
             if path.startswith("/api/"):

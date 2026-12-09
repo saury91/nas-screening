@@ -32,7 +32,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -114,6 +114,9 @@ STREAM_REDIRECT = os.getenv("MUSICDL_STREAM_REDIRECT", "1").strip() != "0"
 # 直链探测只取 2 字节，1.5 秒拿不到就当这个源需要请求头，交给阻塞下载兜底。
 STREAM_PROBE_TIMEOUT = max(0.3, float(os.getenv("MUSICDL_STREAM_PROBE_TIMEOUT", "1.5")))
 STREAM_HINT_TTL = 300
+# 拿不到公开直链时要整曲下载（实测 8–25 秒）。播放器等不起这么久，
+# 最多同步等这么久，剩下的交给后台：本轮先 404 跳下一首，下轮直接读本地文件。
+STREAM_WAIT = float(os.getenv("MUSICDL_STREAM_WAIT", "1.5"))
 # src=all 的合并搜索每次要打七八个源；60 秒内同关键词同 limit 直接复用。
 SEARCH_CACHE_TTL = 60
 SEARCH_CACHE_MAX = 200
@@ -161,12 +164,9 @@ _MIME = {
 _IMAGE_MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
 
 
-def sniff_mime(path):
-    """musicdl 各客户端落盘的扩展名并不总对（千千的 FLAC 会存成 .mp3），按文件头纠正。"""
-    try:
-        with open(path, "rb") as fp:
-            head = fp.read(12)
-    except OSError:
+def sniff_bytes(head):
+    """按文件头判断音频类型：有些上游用 text/html 甚至 application/octet-stream 发 MP3。"""
+    if not head:
         return None
     if head[:4] == b"fLaC":
         return "audio/flac"
@@ -179,6 +179,16 @@ def sniff_mime(path):
     if head[:3] == b"ID3" or head[:1] == b"\xff":
         return "audio/mpeg"
     return None
+
+
+def sniff_mime(path):
+    """musicdl 各客户端落盘的扩展名并不总对（千千的 FLAC 会存成 .mp3），按文件头纠正。"""
+    try:
+        with open(path, "rb") as fp:
+            head = fp.read(12)
+    except OSError:
+        return None
+    return sniff_bytes(head)
 
 
 def log(msg):
@@ -1871,7 +1881,7 @@ def _force_https(url):
     return url
 
 
-def resolve_audio_url(url):
+def resolve_audio_url(url, timeout=None):
     """把网易 outer 地址换成最终 CDN 地址，并强制 https。
 
     outer 接口 302 到 http://m701.music.126.net/...，这个明文地址实测直接 403；
@@ -1884,7 +1894,7 @@ def resolve_audio_url(url):
         return url
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": NETEASE_API + "/"})
     try:
-        with _NO_REDIRECT.open(req, timeout=CONNECT_TIMEOUT) as resp:
+        with _NO_REDIRECT.open(req, timeout=timeout or CONNECT_TIMEOUT) as resp:
             return _force_https(resp.geturl())
     except urllib.error.HTTPError as exc:
         location = (exc.headers or {}).get("Location") if exc.headers else None
@@ -1997,20 +2007,57 @@ def lock_for(sid):
         return lock
 
 
-def ensure_audio(sid, song):
+def _usable_file(path):
+    return bool(path) and os.path.exists(path) and os.path.getsize(path) > 0
+
+
+def _download(song, sid):
+    """在下载线程里再取客户端：首次构造 musicdl 要 3–4 秒，
+    这笔钱不能由「播放请求」这条线程付，否则那首歌唱之前先卡 4 秒。"""
+    return download_one(music_client(), song, sid)
+
+
+def ensure_audio(sid, song, wait=None):
+    """取本地播放文件。
+
+    wait 秒内拿不到就先返回空串，**下载继续在后台跑**：整曲下载实测 8–25 秒，
+    播放器等不起，先 404 让它跳下一首，下一轮播放直接命中本地文件。
+
+    同一首已经在下载时不再排队等（之前锁是按 sid 持有的，排队会把
+    播放器的 3 次重试全堵成一条 25 秒的长请求）。
+    """
     local = STORE.get(sid)[1]
-    if local and os.path.exists(local) and os.path.getsize(local) > 0:
+    if _usable_file(local):
         return local
-    with lock_for(sid):
-        local = STORE.get(sid)[1]
-        if local and os.path.exists(local) and os.path.getsize(local) > 0:
-            return local
-        try:
-            future = _POOL.submit(download_one, music_client(), song, sid)
-            return future.result(timeout=DOWNLOAD_TIMEOUT)
-        except Exception as exc:
-            log("取播放文件 %s 失败: %s" % (sid, exc))
+    with _WARMING_LOCK:
+        if sid in _WARMING:
             return ""
+        # 后台兜底下载要跑 musicdl 全源搜索（十几秒、很吃 CPU）。
+        # 一屏几十首全放不了时，如果每首都在后台起一个，适配器会被自己的
+        # 搜索打满，连「这首有没有直链」这种毫秒级接口都排不上队。
+        if len(_WARMING) >= WARM_MAX:
+            return ""
+        _WARMING.add(sid)
+    try:
+        future = _POOL.submit(_download, song, sid)
+    except Exception as exc:
+        with _WARMING_LOCK:
+            _WARMING.discard(sid)
+        log("取播放文件 %s 提交失败: %s" % (sid, exc))
+        return ""
+
+    def _done(_f, _sid=sid):
+        with _WARMING_LOCK:
+            _WARMING.discard(_sid)
+
+    future.add_done_callback(_done)
+    try:
+        return future.result(timeout=DOWNLOAD_TIMEOUT if wait is None else max(0.1, wait))
+    except FutureTimeoutError:
+        return ""
+    except Exception as exc:
+        log("取播放文件 %s 失败: %s" % (sid, exc))
+        return ""
 
 
 # 直链探测结果：sid -> (过期时间, 地址)；空串也缓存，别每次播放都去撞墙。
@@ -2042,7 +2089,9 @@ def _public_audio_url(song):
         return ""
     url = _force_https(url)
     if "music.163.com/song/media/outer/" in url:
-        url = resolve_audio_url(url)
+        # 这一步只是拿 302 的 Location：探不通就说明这首放不了，
+        # 用探测自己的时限，别按回源下载的 4 秒拖。
+        url = resolve_audio_url(url, timeout=STREAM_PROBE_TIMEOUT)
     if not url.startswith("http"):
         return ""
     # m3u8 是播放列表，浏览器 <audio> 播不了，交给本地下载（musicdl 会 remux 成 mp3）。
@@ -2074,6 +2123,52 @@ def stream_hint(sid, song):
             _STREAM_HINTS.clear()
         _STREAM_HINTS[sid] = (now + (STREAM_HINT_TTL if url else 60), url)
     return url
+
+
+# 网易/QQ 会员曲的替换结果：sid -> (过期时间, 波点同曲)；找不到也缓存 60 秒，
+# 免得同一首放不了时每次播放都再搜一遍。
+_ALT_SONGS = {}
+_ALT_LOCK = threading.Lock()
+ALT_TTL = 1800
+
+
+def alternate_song(sid, song):
+    """网易/QQ 曲目拿不到公开直链时，用「歌名 + 歌手」在波点找同曲。
+
+    实测网易会员曲的 outer 直链会 302 到 music.163.com/404 的一个网页：
+    探测、转发、整曲下载都只会读回 HTML。而波点（酷我曲库）是公开接口，
+    一次同名搜索 0.3–1 秒，返回的直链能匿名 206，基本都能命中。
+
+    只对 NETEASE_DIRECT / QQ_DIRECT 生效，其它源有直链就照旧走自己的路。
+    """
+    if not BODIAN_ENABLED:
+        return None
+    if str(getattr(song, "source", "") or "") not in (NETEASE_DIRECT, QQ_DIRECT):
+        return None
+    with _ALT_LOCK:
+        hit = _ALT_SONGS.get(sid)
+        if hit and hit[0] > time.time():
+            return hit[1]
+    name = str(getattr(song, "song_name", "") or "").strip()
+    artist = str(getattr(song, "singers", "") or "").split(",")[0].strip()
+    alt = None
+    if name:
+        try:
+            found = bodian_search_songs((name + " " + artist).strip(), 8)
+        except Exception as exc:
+            log("波点同曲搜索 %s 失败: %s" % (name, exc))
+            found = []
+        # 同名不同歌的太多了（伴奏、DJ 版、翻唱），歌手也得对得上再算
+        same = [c for c in found
+                if not artist or artist in str(getattr(c, "singers", "") or "")]
+        exact = [c for c in same
+                 if str(getattr(c, "song_name", "") or "").strip() == name]
+        alt = (exact or same or [None])[0]
+    with _ALT_LOCK:
+        if len(_ALT_SONGS) > 300:
+            _ALT_SONGS.clear()
+        _ALT_SONGS[sid] = (time.time() + (ALT_TTL if alt else 60), alt)
+    return alt
 
 
 def warm_audio(sid, song):
@@ -2342,7 +2437,7 @@ class Handler(BaseHTTPRequestHandler):
     def _proxy_audio(self, song):
         url = resolve_audio_url(getattr(song, "download_url", ""))
         if not isinstance(url, str) or not url.startswith("http"):
-            self._json({"error": "该曲目没有可用的音频地址"}, 502)
+            self._json({"error": "该曲目没有可用的音频地址"}, 404)
             return
         headers = {"User-Agent": UA}
         headers.update(dict(getattr(song, "default_download_headers", None) or {}))
@@ -2362,8 +2457,26 @@ class Handler(BaseHTTPRequestHandler):
             return
         with resp:
             status = getattr(resp, "code", 200)
+            # 先读一小段判内容：网易对会员曲会回 200 + 一个网页，
+            # 原样转发出去播放器会把 HTML 当音频解析，表现为「卡住不出声」。
+            head = b""
+            try:
+                head = resp.read(65536)
+            except Exception:
+                pass
+            magic = sniff_bytes(head)
+            mime = magic or str(resp.headers.get("Content-Type") or "")
+            if status >= 400 or not mime.lower().startswith("audio"):
+                log("直连地址不是音频: %s %s" % (status, resp.headers.get("Content-Type") or "-"))
+                self._json({"error": "上游没有可用音源"}, 404)
+                return
+            total = resp.headers.get("Content-Length")
             self.send_response(status)
-            for key in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"):
+            self.send_header("Content-Type", mime)
+            if total:
+                # 开头这段先读出来判类型了，发送时补在最前面，总长度不变
+                self.send_header("Content-Length", total)
+            for key in ("Content-Range", "Accept-Ranges", "ETag", "Last-Modified"):
                 value = resp.headers.get(key)
                 if value:
                     self.send_header(key, value)
@@ -2371,6 +2484,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             if not self._head():
                 try:
+                    if head:
+                        self.wfile.write(head)
                     shutil.copyfileobj(resp, self.wfile, 64 * 1024)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
@@ -2701,11 +2816,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _stream(self, query):
         sid = (query.get("id") or "").strip()
+        t0 = time.time()
         song, local = STORE.get(sid)
         if not song:
             self._json({"error": "未知歌曲 id"}, 404)
             return
-        if local and os.path.exists(local) and os.path.getsize(local) > 0:
+        if _usable_file(local):
             # 本地文件完整：照旧自己发，Range/seek 全由 _file 负责。
             ext = Path(local).suffix.lower()
             self._file(local, sniff_mime(local) or _MIME.get(ext, "audio/mpeg"))
@@ -2714,18 +2830,50 @@ class Handler(BaseHTTPRequestHandler):
         # 同时后台把整曲落到本地，下次播放（包括拖动进度条）就走本地文件。
         if STREAM_REDIRECT:
             hint = stream_hint(sid, song)
+            if time.time() - t0 > 0.5:
+                log("stream %s 探测 %.2fs → %s" % (sid, time.time() - t0, "直链" if hint else "无"))
             if hint:
                 warm_audio(sid, song)
                 self._redirect(hint)
                 return
-        # 直链要 Referer/Cookie（或根本没有直链）的源只能等下载，保留原来的兜底。
-        path = ensure_audio(sid, song)
-        if not path:
+        # 网易/QQ 的直链要会员 Cookie：探不通就是真放不了，换个源找同名曲。
+        # 这一步必须排在某「本地下载」之前 —— 那首的下载也只会读回一个 404 网页，
+        # 白等十几秒，还把后台队列占满，连带后面的歌一起卡。
+        if str(getattr(song, "source", "") or "") in (NETEASE_DIRECT, QQ_DIRECT):
+            alt = alternate_song(sid, song)
+            if alt is not None:
+                if STREAM_REDIRECT:
+                    hint = _public_audio_url(alt)
+                    if time.time() - t0 > 0.5:
+                        log("stream %s 同曲 %.2fs → %s" % (sid, time.time() - t0,
+                                                          "直链" if hint else "无"))
+                    if hint:
+                        warm_audio(sid, alt)
+                        self._redirect(hint)
+                        return
+                path = ensure_audio(sid, alt, wait=STREAM_WAIT)
+                if path:
+                    ext = Path(path).suffix.lower()
+                    self._file(path, sniff_mime(path) or _MIME.get(ext, "audio/mpeg"))
+                    return
+            self._json({"error": "暂无可用音源"}, 404)
+            return
+        # 没有公开直链：只剩「本地下载」一条路，等不起（见 ensure_audio）。
+        path = ensure_audio(sid, song, wait=STREAM_WAIT)
+        if time.time() - t0 > 0.5:
+            log("stream %s 取文件 %.2fs → %s" % (sid, time.time() - t0, "本地" if path else "无"))
+        if path:
+            ext = Path(path).suffix.lower()
+            self._file(path, sniff_mime(path) or _MIME.get(ext, "audio/mpeg"))
+            return
+        # 直链存在但要 Referer/Cookie（部分音源）：边读边转，首字节很快。
+        # 网易 outer 地址不在此列：它要么刚才就探通了，要么是会员曲只会回网页，
+        # 再转一次只是白等（resolve_audio_url 自己还要 4 秒）。
+        download_url = str(getattr(song, "download_url", "") or "")
+        if download_url.startswith("http") and "music.163.com/song/media/outer/" not in download_url:
             self._proxy_audio(song)
             return
-        ext = Path(path).suffix.lower()
-        mime = sniff_mime(path) or _MIME.get(ext, "audio/mpeg")
-        self._file(path, mime)
+        self._json({"error": "暂无可用音源"}, 404)
 
     def _cover(self, query):
         text = (query.get("text") or "").strip()
@@ -2752,6 +2900,9 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    # 默认 backlog 只有 5：一屏封面/连播十几条并发进来，超出的连接会被内核
+    # 直接丢掉再 SYN 重传，客户端侧就是莫名其妙的 4 秒、8 秒。
+    request_queue_size = 128
 
 
 def main():
@@ -2767,6 +2918,16 @@ def main():
     log("cache dir: %s" % CACHE_DIR)
     log("cache limits: audio %dMB / covers %dMB" % (AUDIO_CACHE_MB, COVER_CACHE_MB))
     log("playlists: %s" % PLAYLISTS_PATH)
+
+    # musicdl 客户端第一次构造要加载几十个音源模块（秒级），
+    # 不预热的话这笔钱由「第一首播放」替它付，表现为开机第一次点歌特别慢。
+    def warm_client():
+        try:
+            music_client()
+        except Exception as exc:
+            log("预热 musicdl 客户端失败: %s" % exc)
+
+    threading.Thread(target=warm_client, name="warm-client", daemon=True).start()
     if VIRTUAL_ENABLED:
         # 首页精选栏首次构建要打 4 组上游搜索（约 3–15 秒），启动就预热，
         # 免得用户第一次打开音乐页对着骨架屏干等。

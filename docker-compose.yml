@@ -50,16 +50,19 @@ services:
       MUSICDL_ADAPTER_HOST: 0.0.0.0
       MUSICDL_ADAPTER_PORT: "8078"
       MUSICDL_CACHE_DIR: /cache
-      # 冷缓存时尽量 302 到上游直链（不阻塞下载），探测放宽到 3 秒：
-      # 1.5 秒探不通的源会退回「先下载整曲再发」，这类就是要等十几秒的卡顿来源。
+      # 冷缓存时尽量 302 到上游直链（不阻塞下载）。
+      # 探测时限就是「这首放不了」的判定上限：1.2 秒探不通直接判无音源。
       MUSICDL_STREAM_REDIRECT: "1"
-      MUSICDL_STREAM_PROBE_TIMEOUT: "3"
+      MUSICDL_STREAM_PROBE_TIMEOUT: "1.2"
       # 回源下载的超时收紧：取不到音源的曲子会一直卡在下载上，
       # 默认 15 秒太久，播放器要干等到超时才跳下一首。
       MUSICDL_CONNECT_TIMEOUT: "4"
       MUSICDL_READ_TIMEOUT: "8"
       # 后台整曲预热最多同时 2 首（默认原来是 32，会把适配器 CPU 打满）
       MUSICDL_WARM_MAX: "2"
+      # 拿不到公开直链时最多同步等 0.6 秒，之后立刻 404 跳下一首，
+      # 下载留在后台跑完，下一轮播放直接读本地文件（整曲下载实测 8–25 秒）。
+      MUSICDL_STREAM_WAIT: "0.6"
       TZ: Asia/Shanghai
     volumes:
       # 歌单/封面/音频缓存，删掉即重新抓取

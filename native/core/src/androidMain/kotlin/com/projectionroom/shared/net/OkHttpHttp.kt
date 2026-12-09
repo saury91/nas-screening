@@ -68,7 +68,17 @@ class OkHttpHttp(
                 .apply { if (!referer.isNullOrBlank()) header("Referer", referer) }
                 .build()
             noFollow.newCall(req).execute().use { resp ->
-                resp.header("Location")?.takeIf { it.startsWith("http") } ?: url
+                val loc = resp.header("Location")
+                when {
+                    // 302 到 CDN 直链：用 Location（地址有时效，不能缓存）
+                    resp.isRedirect && loc != null && loc.startsWith("http") -> loc
+                    // 代理直接把音频吐回来（200/206）：就播这个代理地址
+                    resp.isSuccessful -> url
+                    // 4xx/5xx 意思是「这首没有音源」：返回空串立刻跳下一首。
+                    // 以前这里落回 url，播放器拿着 404 地址又去撞好几轮才报错，
+                    // 一首放不了的歌要耗四秒。
+                    else -> ""
+                }
             }
         }
 
