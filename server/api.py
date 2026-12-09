@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler
 
 from .cache import cache_drop, cache_peek
 from .config import (CATEGORIES, CAT_ORDER, CAT_SLUG, DB_PATH, LYRIC_API,
-                     LYRIC_REFERER, PUBLIC_BASE_URL, SLUG_CAT, STATIC)
+                     LYRIC_REFERER, SLUG_CAT, STATIC)
 from .db import (dbrun, delete_fav, delete_history, note_search, pref_json,
                  source_get, sources_list, toggle_fav, touch_history)
 from .log import log
@@ -66,21 +66,6 @@ def _err(msg, code=400):
     return _json({"ok": False, "error": msg, "msg": msg}, code)
 
 
-def _origin_of(headers):
-    """当前请求的对外来源（scheme://host）。"""
-    if PUBLIC_BASE_URL:
-        return PUBLIC_BASE_URL
-    host = (headers.get("X-Forwarded-Host") or headers.get("Host") or "")
-    host = host.split(",")[0].strip()
-    if not host:
-        return ""
-    proto = (headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
-    return (proto if proto in ("http", "https") else "http") + "://" + host
-
-
-_MEDIA_KEYS = ("cover", "url")
-
-
 def _audio_mime(b):
     """按文件头认音频格式：上游发错 Content-Type 时用它兜底。"""
     if not b:
@@ -94,35 +79,6 @@ def _audio_mime(b):
     if b[4:8] == b"ftyp":
         return "audio/mp4"
     return ""
-
-
-def _same_origin(obj, origin):
-    """把封面/音频地址递归改成本站地址。
-
-    音乐适配层按它自己的 Host 拼地址（http://192.168.0.11:8078/cover?...），
-    这种地址只在内网通：手机用流量、或走域名反代访问时封面全空、音频取不到。
-    这里统一换成「当前访问地址 + /api/proxy?u=…」，客户端只认 NAS 一个端口。
-    外部 CDN 的绝对地址原样保留（外网本来就能访问）。
-    """
-    if not origin or obj is None:
-        return obj
-    base = musicbox.api_base()
-
-    def fix(v):
-        if not isinstance(v, str) or not v:
-            return v
-        if base and v.startswith(base):
-            return origin + "/api/proxy?u=" + urllib.parse.quote(v, safe="")
-        if v.startswith("/") and not v.startswith("//"):
-            return origin + v
-        return v
-
-    if isinstance(obj, dict):
-        return {k: (fix(v) if k in _MEDIA_KEYS and isinstance(v, str)
-                    else _same_origin(v, origin)) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_same_origin(v, origin) for v in obj]
-    return obj
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -338,9 +294,6 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     # ── GET ──────────────────────────────────────────────────
-    def _origin(self):
-        return _origin_of(self.headers)
-
     def _proxy_stream(self, u, range_header, extra=None):
         """分片透传：读一块发一块。
 
@@ -480,16 +433,6 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(400, b'{"error":"bad id"}')
                 return self._proxy_stream(u, self.headers.get("Range"),
                                           extra={"Referer": musicbox.referer()})
-            if path.startswith("/api/music/upstream/"):
-                # 适配器的同源出口：App 端配置包里的 music.api 指向这里，
-                # 内网/外网都只连 NAS 一个端口，不依赖 8078 是否可达。
-                base = musicbox.api_base()
-                if not base:
-                    return self._send(404, b'{"error":"music not configured"}')
-                rest = path[len("/api/music/upstream"):]
-                u = base + rest + (("?" + p.query) if p.query else "")
-                return self._proxy_stream(u, self.headers.get("Range"),
-                                          extra={"Referer": musicbox.referer()})
             if path.startswith("/api/"):
                 r = self._api_get(path, qs)
                 # 少数分支（升级包）自己就把响应发出去了，返回 None；
@@ -578,11 +521,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 音乐聚合接口也随配置走：接口换域名/失效时改环境变量重发配置就行，
                 # 不必等一个 APK 版本。没配就是空串，App 端据此显示「未配置」。
                 # lyricApi / lyricReferer 同理：歌词端点也由配置下发，App 里不留默认地址。
-                # api 给的是本站的 /api/music/upstream 出口（不是适配器的 8078）：
-                # 手机在流量/外网下只连 NAS 一个端口，8078 不用对外暴露。
-                "music": {"api": (self._origin() + "/api/music/upstream")
-                                   if musicbox.configured() else "",
-                          "referer": musicbox.referer(),
+                "music": {"api": musicbox.api_base(), "referer": musicbox.referer(),
                           "lyricApi": LYRIC_API, "lyricReferer": LYRIC_REFERER},
             }
             ver = hashlib.sha1(
@@ -810,8 +749,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 size = 30
             try:
-                return _json({"sections": _same_origin(musicbox.home_sections(
-                    limit=lim, size=size, src=qs.get("src") or ""), self._origin())})
+                return _json({"sections": musicbox.home_sections(
+                    limit=lim, size=size, src=qs.get("src") or "")})
             except Exception:
                 return _json({"sections": []})
         if path == "/api/music/album":
@@ -831,8 +770,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 lim = 14
             try:
-                return _json({"items": _same_origin(musicbox.recommend(
-                    limit=lim, src=qs.get("src") or ""), self._origin())})
+                return _json({"items": musicbox.recommend(
+                    limit=lim, src=qs.get("src") or "")})
             except Exception:
                 return _json({"items": []})
         if path == "/api/music/playlists":
@@ -845,14 +784,13 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 off = 0
             return _json({"cat": qs.get("cat") or "", "offset": off,
-                          "items": _same_origin(musicbox.category_playlists(
+                          "items": musicbox.category_playlists(
                               qs.get("cat") or "", limit=lim, offset=off,
                               fresh=qs.get("fresh") == "1",
-                              src=qs.get("src") or ""), self._origin())})
+                              src=qs.get("src") or "")})
         if path == "/api/music/playlist":
             try:
-                return _json(_same_origin(
-                    musicbox.playlist(qs.get("id") or ""), self._origin()))
+                return _json(musicbox.playlist(qs.get("id") or ""))
             except Exception as e:
                 return _err("歌单读不到：%s" % str(e)[:120], 502)
         if path == "/api/music/online":
@@ -866,9 +804,8 @@ class Handler(BaseHTTPRequestHandler):
             # 没配新源时保留原来的直连搜歌通道，避免破坏旧配置。
             if musicbox.configured():
                 try:
-                    return _json({"items": _same_origin(musicbox.search(
-                        kw, limit=lim, src=qs.get("src") or ""), self._origin()),
-                        "disabled": False})
+                    return _json({"items": musicbox.search(
+                        kw, limit=lim, src=qs.get("src") or ""), "disabled": False})
                 except Exception:
                     return _json({"items": [], "disabled": False})
             return _json(music.online_search(kw, limit=lim))

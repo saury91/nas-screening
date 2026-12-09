@@ -12,11 +12,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORT = int(os.environ.get("PORT", "8899"))
 HOST = os.environ.get("HOST", "0.0.0.0")
 
-# 对外访问地址（例如 https://nas.example.com）。
-# 不填就按请求的 Host / X-Forwarded-* 推：内网直连得到内网地址，
-# 域名反代得到域名。反向代理没透传原始 Host 时，填这里最稳。
-PUBLIC_BASE_URL = (os.environ.get("PUBLIC_BASE_URL", "") or "").rstrip("/")
-
 # ── 数据与静态资源 ─────────────────────────────────────────────
 DB_PATH = os.environ.get("DB_PATH") or os.path.join(ROOT, "data", "media.db")
 STATIC = os.environ.get("STATIC_DIR") or os.path.join(ROOT, "static")
