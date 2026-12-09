@@ -18,13 +18,15 @@ services:
       LIVE_AUTO_HOUR: "4"
       # 每日维护按本地钟点触发：镜像里没有 tzdata，靠下面挂宿主时区文件生效
       TZ: Asia/Shanghai
-      # 在线音乐走同项目的 musicdl-adapter，客户端直连这个地址（不经过本服务转发）。
-      # 因此它必须「内网和外网都能访问到」：适配器按请求的 Host 拼封面地址，
-      # 填容器名或只在内网通的内网 IP，手机在外网时封面/播放都会失败。
-      # 例：https://music.example.com（反代 8078，透传 Host 与 X-Forwarded-Proto）
+      # 在线音乐走同项目的 musicdl-adapter，由本服务统一转发（客户端只连 8899）。
+      # 这个地址只要「本服务能访问到」即可，内网 IP 或容器名都行；
+      # 客户端看到的封面/播放地址会按当前访问地址改写，不受这里影响。
       MUSICBOX_API: ${MUSICBOX_API:-http://192.168.0.11:8078}
       # 适配器在 compose 内网里，代理需要放行私网；回环地址仍然硬拒绝
       PROXY_ALLOW_PRIVATE: "1"
+      # 外网访问地址（如 https://nas.example.com）。留空则按请求 Host 推。
+      # 反代没透传原始 Host 时必须填，否则下发的封面/播放地址还是内网 IP。
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
     volumes:
       - ./data:/data
       - /usr/share/zoneinfo/Asia/Shanghai:/etc/localtime:ro
